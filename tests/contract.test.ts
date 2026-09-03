@@ -6,7 +6,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createExecutionPlan,
-  postmanRepoSyncActionContract
+  postmanRepoSyncActionContract,
+  type PrebuiltCollectionEntry,
+  type PrebuiltCollectionRole,
+  type PrebuiltCollectionsManifest
 } from '../src/contracts.js';
 import { resolveInputs } from '../src/index.js';
 
@@ -15,27 +18,57 @@ const packageManifest = JSON.parse(
   readFileSync(resolve(repoRoot, 'package.json'), 'utf8')
 ) as {
   main: string;
-  scripts: { build: string };
+  scripts: {
+    build: string;
+    bundle?: string;
+    'verify:dist'?: string;
+    'verify:dist:shape'?: string;
+    'verify:dist:parity'?: string;
+    'verify:dist:assert'?: string;
+  };
 };
 
 describe('postman-repo-sync-action contract', () => {
+  it('declares the service-directory and dynamic workflow-generation contract', () => {
+    const actionYaml = parse(readFileSync(resolve(repoRoot, 'action.yml'), 'utf8')) as {
+      inputs: Record<string, { required?: boolean; default?: string }>;
+    };
+
+    expect(postmanRepoSyncActionContract.inputs['working-directory']).toMatchObject({
+      required: false,
+      default: ''
+    });
+    expect(actionYaml.inputs['working-directory']).toMatchObject({
+      required: false,
+      default: ''
+    });
+    expect(postmanRepoSyncActionContract.inputs['generate-ci-workflow'].default).toBeUndefined();
+    expect(actionYaml.inputs['generate-ci-workflow'].default).toBeUndefined();
+  });
+
   it('keeps the action surface in kebab-case with bifrost as the default backend', () => {
     expect(postmanRepoSyncActionContract.defaults.integrationBackend).toBe('bifrost');
 
     expect(Object.keys(postmanRepoSyncActionContract.inputs)).toEqual([
+      'working-directory',
       'generate-ci-workflow',
       'ci-workflow-path',
+      'ci-runner-os',
       'project-name',
       'workspace-id',
       'baseline-collection-id',
       'monitor-type',
       'smoke-collection-id',
       'contract-collection-id',
+      'onboarding-scope',
+      'prebuilt-collections-json',
       'collection-sync-mode',
       'spec-sync-mode',
       'release-label',
       'monitor-id',
       'mock-url',
+      'mock-visibility',
+      'mock-environment-enabled',
       'monitor-cron',
       'environments-json',
       'git-provider',
@@ -55,7 +88,12 @@ describe('postman-repo-sync-action contract', () => {
       'postman-api-key',
       'postman-access-token',
       'team-id',
+      'secrets-resolver',
       'credential-preflight',
+      'branch-strategy',
+      'canonical-branch',
+      'channels',
+      'preview-ttl',
       'github-token',
       'gh-fallback-token',
       'org-mode',
@@ -63,9 +101,10 @@ describe('postman-repo-sync-action contract', () => {
       'ssl-client-cert',
       'ssl-client-key',
       'ssl-client-passphrase',
-      'ssl-extra-ca-certs',
-      'spec-id',
-      'spec-path',
+        'ssl-extra-ca-certs',
+        'spec-id',
+        'spec-content-changed',
+        'spec-path',
       'postman-region',
       'postman-stack'
     ]);
@@ -77,9 +116,17 @@ describe('postman-repo-sync-action contract', () => {
       'environment-sync-status',
       'environment-uids-json',
       'mock-url',
+      'mock-visibility',
+      'mock-auth-required',
+      'mock-environment-uid',
+      'mock-environment-status',
       'monitor-id',
       'repo-sync-summary-json',
-      'commit-sha'
+      'commit-sha',
+      'sync-status',
+      'branch-decision',
+      'spec-version-tag',
+      'spec-version-url'
     ]);
   });
 
@@ -121,6 +168,24 @@ describe('postman-repo-sync-action contract', () => {
     ).toThrow(/Unsupported credential-preflight/);
   });
 
+  it('defaults mock visibility to private while preserving an explicit public opt-out', () => {
+    const definition = postmanRepoSyncActionContract.inputs['mock-visibility'];
+    expect(definition.default).toBe('private');
+    expect(definition.allowedValues).toEqual(['public', 'private']);
+
+    const actionYaml = parse(readFileSync(resolve(repoRoot, 'action.yml'), 'utf8')) as {
+      inputs: Record<string, { default?: string }>;
+    };
+    expect(actionYaml.inputs['mock-visibility']?.default).toBe('private');
+    expect(resolveInputs({ INPUT_PROJECT_NAME: 'core-payments' }).mockVisibility).toBe('private');
+    expect(
+      resolveInputs({
+        INPUT_PROJECT_NAME: 'core-payments',
+        INPUT_MOCK_VISIBILITY: 'public'
+      }).mockVisibility
+    ).toBe('public');
+  });
+
   it('resolves Azure DevOps provider defaults from pipeline environment', () => {
     const inputs = resolveInputs({
       INPUT_PROJECT_NAME: 'core-payments',
@@ -139,6 +204,23 @@ describe('postman-repo-sync-action contract', () => {
     expect(inputs.githubRefName).toBe('ado-sync');
     expect(inputs.adoToken).toBe('system-access-token');
     expect(inputs.ciWorkflowPath).toBe('azure-pipelines.yml');
+    expect(inputs.ciRunnerOs).toBe('linux');
+  });
+
+  it('accepts an explicit Windows CI runner without changing the Linux default', () => {
+    expect(resolveInputs({ INPUT_PROJECT_NAME: 'core-payments' }).ciRunnerOs).toBe('linux');
+    expect(
+      resolveInputs({
+        INPUT_PROJECT_NAME: 'core-payments',
+        INPUT_CI_RUNNER_OS: 'windows'
+      }).ciRunnerOs
+    ).toBe('windows');
+    expect(() =>
+      resolveInputs({
+        INPUT_PROJECT_NAME: 'core-payments',
+        INPUT_CI_RUNNER_OS: 'solaris'
+      })
+    ).toThrow(/ci-runner-os/);
   });
 
   it('documents current behavior and current-ref push semantics', () => {
@@ -149,6 +231,20 @@ describe('postman-repo-sync-action contract', () => {
     expect(readme).toContain('`.postman/resources.yaml` with local-to-cloud resource mappings.');
     expect(readme).toContain('For existing repositories that already own their CI workflow, disable workflow generation');
     expect(readme).toContain('Use this for customer-managed PR workflows.');
+  });
+
+  it('documents the canonical Collection v3 artifact and state-v2 layouts', () => {
+    const artifactLayout = readFileSync(resolve(repoRoot, 'docs/artifact-layout.md'), 'utf8');
+
+    expect(artifactLayout).toContain('`.resources/definition.yaml`');
+    expect(artifactLayout).toContain('`$kind:`');
+    expect(artifactLayout).toContain('legacy `collection.yaml`');
+    expect(artifactLayout).toContain('version: 2');
+    expect(artifactLayout).toContain('`canonical.collections`');
+    expect(artifactLayout).toContain('`canonical.environments`');
+    expect(artifactLayout).toContain('`canonical.specs`');
+    expect(artifactLayout).not.toContain('localResources');
+    expect(artifactLayout).not.toContain('cloudResources');
   });
 
   it('keeps action metadata aligned with the contract surface', () => {
@@ -163,10 +259,22 @@ describe('postman-repo-sync-action contract', () => {
       main: 'dist/action.cjs'
     });
     expect(packageManifest.main).toBe('dist/index.cjs');
-    expect(packageManifest.scripts.build).toContain('src/index.ts --bundle');
-    expect(packageManifest.scripts.build).toContain('--outfile=dist/index.cjs');
-    expect(packageManifest.scripts.build).toContain('src/main.ts --bundle');
-    expect(packageManifest.scripts.build).toContain('--outfile=dist/action.cjs');
+    expect(packageManifest.scripts.bundle).toContain('src/index.ts --bundle');
+    expect(packageManifest.scripts.bundle).toContain('--outfile=dist/index.cjs');
+    expect(packageManifest.scripts.bundle).toContain('src/main.ts --bundle');
+    expect(packageManifest.scripts.bundle).toContain('--outfile=dist/action.cjs');
+    expect(packageManifest.scripts.bundle).toContain('--banner:js="#!/usr/bin/env node"');
+    expect(packageManifest.scripts.bundle).toContain("process.platform!=='win32'");
+    expect(packageManifest.scripts.bundle).toContain("chmodSync('dist/cli.cjs',0o755)");
+    expect(packageManifest.scripts.build).toBe('npm run typecheck && npm run bundle');
+    expect(packageManifest.scripts['verify:dist:shape']).toBe('node scripts/verify-dist-artifact.mjs');
+    expect(packageManifest.scripts['verify:dist:parity']).toBe(
+      'git diff --ignore-space-at-eol --text --exit-code -- dist'
+    );
+    expect(packageManifest.scripts['verify:dist:assert']).toBe(
+      'npm run verify:dist:shape && npm run verify:dist:parity'
+    );
+    expect(packageManifest.scripts['verify:dist']).toBe('npm run build && npm run verify:dist:assert');
 
     expect(Object.keys(actionYaml.inputs)).toEqual(
       Object.keys(postmanRepoSyncActionContract.inputs)
@@ -199,10 +307,12 @@ describe('postman-repo-sync-action contract', () => {
     expect(readme).toContain('[Security](SECURITY.md)');
     expect(readme).toContain('[Support](SUPPORT.md)');
     expect(readme).toContain('[Release policy](RELEASE_POLICY.md)');
-    expect(readme).not.toMatch(/preview/i);
+    // "preview" is a shipped branch-strategy mode (branch-aware sync); only
+    // pre-release phrasing stays banned from marketplace docs.
+    expect(readme).not.toMatch(/preview feature|public preview|private preview|in preview/i);
     expect(publicDocs).not.toMatch(/\binternal\b/i);
 
-    expect(credentials).toContain('postman-cs/postman-resolve-service-token-action@v1');
+    expect(credentials).toContain('postman-cs/postman-resolve-service-token-action@v2');
     expect(credentials).toContain('Legacy fallback');
     expect(credentials).toContain('non-service-account access token');
     expect(credentials).not.toContain('`off` skips');
@@ -245,5 +355,135 @@ describe('postman-repo-sync-action contract', () => {
         githubRefName: 'feature/no-push'
       }).resolvedCurrentRef
     ).toBe('');
+
+    expect(
+      createExecutionPlan({
+        repoWriteMode: 'commit-and-push',
+        currentRef: 'refs/tags/v1.2.3',
+        githubRefName: 'v1.2.3'
+      }).resolvedCurrentRef
+    ).toBe('');
+
+    expect(
+      createExecutionPlan({
+        repoWriteMode: 'commit-and-push',
+        currentRef: 'refs/heads/refs/tags/v1.2.3'
+      }).resolvedCurrentRef
+    ).toBe('');
+
+    expect(
+      createExecutionPlan({
+        repoWriteMode: 'commit-and-push',
+        currentRef: 'refs/heads/refs/pull/42/merge'
+      }).resolvedCurrentRef
+    ).toBe('');
+
+    expect(
+      createExecutionPlan({
+        repoWriteMode: 'commit-and-push',
+        currentRef: 'refs/pull/42/merge',
+        githubHeadRef: 'refs/heads/feature/customer-sync',
+        githubRefName: '42/merge'
+      }).resolvedCurrentRef
+    ).toBe('feature/customer-sync');
+
+    expect(
+      createExecutionPlan({
+        repoWriteMode: 'commit-and-push',
+        currentRef: 'refs/pull/42/merge',
+        githubHeadRef: 'refs/tags/v1.2.3',
+        githubRefName: 'feature/customer-sync'
+      }).resolvedCurrentRef
+    ).toBe('');
+
+    expect(
+      createExecutionPlan({
+        repoWriteMode: 'commit-and-push',
+        githubRefName: '42/merge'
+      }).resolvedCurrentRef
+    ).toBe('');
+  });
+
+  it('defines prebuilt-collections-json semantic contract schema and default behavior', () => {
+    const inputDef = postmanRepoSyncActionContract.inputs['prebuilt-collections-json'];
+    const contractsSource = readFileSync(resolve(repoRoot, 'src/contracts.ts'), 'utf8');
+    const readme = readFileSync(resolve(repoRoot, 'README.md'), 'utf8');
+    expect(inputDef).toBeDefined();
+    expect(inputDef.required).toBe(false);
+    expect(inputDef.default).toBe('');
+
+    const actionYaml = parse(readFileSync(resolve(repoRoot, 'action.yml'), 'utf8')) as {
+      inputs: Record<string, { required?: boolean; default?: string; description?: string }>;
+    };
+    const actionInput = actionYaml.inputs['prebuilt-collections-json'];
+    expect(actionInput?.required).toBe(false);
+    expect(actionInput?.default).toBe('');
+    expect(actionInput?.description).toBe(inputDef.description);
+
+    // Verify descriptions contain semantic schema elements and no arbitrary cap language.
+    expect(inputDef.description).toContain('baseline, smoke, or contract roles');
+    expect(inputDef.description).toContain('confined repo-relative path');
+    expect(inputDef.description).toContain(
+      'SHA-256 artifact digest of the on-disk v3 collection tree (sorted relative-path + NUL + bytes + NUL)'
+    );
+    expect(inputDef.description).toContain(
+      'optional payloadDigest field is the semantic v2 payload digest carried for provenance (format-validated only, not the reuse gate)'
+    );
+    expect(contractsSource).toContain(
+      'SHA-256 digest of the canonical v2 payload (optional; format-validated provenance only, not the reuse gate)'
+    );
+    expect(contractsSource).not.toContain('payload (optional; verified when present)');
+    expect(actionInput?.description).toContain(
+      'payloadDigest field is the semantic v2 payload digest carried for provenance (format-validated only, not the reuse gate)'
+    );
+    expect(readme).toContain(
+      'payloadDigest field is the semantic v2 payload digest carried for provenance (format-validated only, not the reuse gate)'
+    );
+    expect(inputDef.description).toContain('canonical cloud ID');
+    expect(inputDef.description).not.toMatch(/depth|length|threshold|limit|cap/i);
+
+    // Verify schema type compatibility
+    const entry: PrebuiltCollectionEntry = {
+      role: 'baseline',
+      collectionPath: 'postman/collections/baseline',
+      cloudId: '12345678-baseline-id',
+      artifactDigest: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+    };
+    const validRoles: PrebuiltCollectionRole[] = ['baseline', 'smoke', 'contract'];
+    expect(validRoles).toContain(entry.role);
+
+    const manifestArray: PrebuiltCollectionsManifest = [entry];
+    const manifestObject: PrebuiltCollectionsManifest = {
+      schemaVersion: 1,
+      collections: [entry]
+    };
+    expect(manifestArray).toBeDefined();
+    expect(manifestObject).toBeDefined();
+
+    // Standalone behavior absent input unchanged
+    const plan = createExecutionPlan();
+    expect(plan.outputs).toBeDefined();
+  });
+
+  it('defaults onboarding scope to full and supports a spec-only opt-in', () => {
+    const inputDef = postmanRepoSyncActionContract.inputs['onboarding-scope'];
+    const actionYaml = parse(readFileSync(resolve(repoRoot, 'action.yml'), 'utf8')) as {
+      inputs: Record<string, { required?: boolean; default?: string }>;
+    };
+
+    expect(inputDef).toMatchObject({
+      required: false,
+      default: 'full',
+      allowedValues: ['full', 'spec-only']
+    });
+    expect(actionYaml.inputs['onboarding-scope']).toMatchObject({
+      required: false,
+      default: 'full'
+    });
+    expect(resolveInputs({}).onboardingScope).toBe('full');
+    expect(resolveInputs({ INPUT_ONBOARDING_SCOPE: 'spec-only' }).onboardingScope).toBe('spec-only');
+    expect(() =>
+      resolveInputs({ INPUT_ONBOARDING_SCOPE: 'specs-only' })
+    ).toThrow('onboarding-scope must be either full or spec-only');
   });
 });

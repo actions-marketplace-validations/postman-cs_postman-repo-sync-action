@@ -1,9 +1,35 @@
+import { resolveCurrentRef as resolveRepoMutationCurrentRef } from './lib/github/repo-mutation.js';
+
 export type ActionInputDefinition = {
   description: string;
   required: boolean;
   default?: string;
   allowedValues?: string[];
 };
+
+export type PrebuiltCollectionRole = 'baseline' | 'smoke' | 'contract';
+
+export type PrebuiltCollectionEntry = {
+  /** Unique role within the manifest ('baseline', 'smoke', or 'contract'). */
+  role: PrebuiltCollectionRole;
+  /** Confined repo-relative path to the locally materialized Collection v3 tree. */
+  collectionPath: string;
+  /** Legacy alias for collectionPath accepted at parse time. */
+  path?: string;
+  /** Canonical cloud ID for the collection. */
+  cloudId: string;
+  /** SHA-256 digest of the canonical v2 payload (optional; format-validated provenance only, not the reuse gate). */
+  payloadDigest?: string;
+  /** SHA-256 artifact digest of the on-disk v3 collection tree (sorted relative-path + NUL + bytes + NUL). */
+  artifactDigest: string;
+};
+
+export type PrebuiltCollectionsManifest =
+  | PrebuiltCollectionEntry[]
+  | {
+      schemaVersion: 1;
+      collections: PrebuiltCollectionEntry[];
+    };
 
 export type ActionOutputDefinition = {
   description: string;
@@ -64,16 +90,25 @@ export const postmanRepoSyncActionContract: {
     committerEmail: 'support@postman.com'
   },
   inputs: {
-
-    'generate-ci-workflow': {
-      description: 'Whether to generate the CI workflow file',
+    'working-directory': {
+      description: 'Repository-root-relative directory used for all local inputs and generated artifacts.',
       required: false,
-      default: 'true'
+      default: ''
+    },
+    'generate-ci-workflow': {
+      description: 'Whether to generate the CI workflow file. Defaults to true at the repository root and false when working-directory is set.',
+      required: false
     },
     'ci-workflow-path': {
       description: 'Path to write the generated CI workflow file',
       required: false,
       default: '.github/workflows/ci.yml'
+    },
+    'ci-runner-os': {
+      description: 'Runner operating system for the generated CI workflow.',
+      required: false,
+      default: 'linux',
+      allowedValues: ['linux', 'windows']
     },
     'project-name': {
       description: 'Service project name used for environment, mock, and monitor naming.',
@@ -100,6 +135,18 @@ export const postmanRepoSyncActionContract: {
       description: 'Contract collection ID used for exported artifacts.',
       required: false
     },
+    'onboarding-scope': {
+      description: 'Onboarding scope. Use full for the complete pipeline or spec-only for repository linking and workspace/spec state only.',
+      required: false,
+      default: 'full',
+      allowedValues: ['full', 'spec-only']
+    },
+    'prebuilt-collections-json': {
+      description:
+        'Optional digest-bound JSON manifest of unique baseline, smoke, or contract roles with confined repo-relative path, SHA-256 artifact digest of the on-disk v3 collection tree (sorted relative-path + NUL + bytes + NUL), and canonical cloud ID. The optional payloadDigest field is the semantic v2 payload digest carried for provenance (format-validated only, not the reuse gate). Exact role, path, cloudId, and artifactDigest matches reuse the on-disk tree without a cloud snapshot read.',
+      required: false,
+      default: ''
+    },
     'collection-sync-mode': {
       description: 'Collection sync lifecycle mode (refresh or version).',
       required: false,
@@ -122,13 +169,24 @@ export const postmanRepoSyncActionContract: {
       description: 'Existing mock server URL. When set, the action validates and reuses this mock instead of creating a new one.',
       required: false
     },
+    'mock-visibility': {
+      description: 'Required mock access policy. Public is anonymous; private requires a runtime x-api-key supplied by the caller and is never persisted by repo-sync.',
+      required: false,
+      default: 'private',
+      allowedValues: ['public', 'private']
+    },
+    'mock-environment-enabled': {
+      description: 'Create or update a dedicated manual-validation environment whose baseUrl is the validated mock URL. This environment is excluded from runtime CI selection and never contains a mock credential.',
+      required: false,
+      default: 'false'
+    },
     'monitor-cron': {
       description: "Cron expression for monitor scheduling (e.g. '0 */6 * * *'). When empty, the monitor is created disabled and triggered to run once per workflow invocation (and once on every subsequent run).",
       required: false,
       default: ''
     },
     'environments-json': {
-      description: 'JSON array of environment slugs to create or update.',
+      description: 'JSON array of environment slugs or full definitions ({slug, values}) to create or replace. Secret-typed values must be empty runtime slots.',
       required: false,
       default: '["prod"]'
     },
@@ -142,7 +200,7 @@ export const postmanRepoSyncActionContract: {
       required: false
     },
     'repo-url': {
-      description: 'Explicit repository URL. Defaults to the workflow repository URL.',
+      description: 'Explicit repository URL. Defaults to the workflow repository URL. For commit-and-push it must identify the checked-out origin.',
       required: false
     },
     'integration-backend': {
@@ -214,12 +272,42 @@ export const postmanRepoSyncActionContract: {
       required: false,
       default: ''
     },
+    'secrets-resolver': {
+      description:
+        'Cloud secret store the generated environments seed credential slots for (none, aws, azure, gcp). Must match the value passed to bootstrap and smoke-flow.',
+      required: false,
+      default: 'none',
+      allowedValues: ['none', 'aws', 'azure', 'gcp']
+    },
     'credential-preflight': {
       description:
         'Credential identity preflight policy. warn (default) logs a note and continues when postman-api-key and postman-access-token resolve to different parent orgs; enforce fails the run on that condition before any workspace is created. Both modes warn when postman-access-token is not a service-account token.',
       required: false,
       default: 'warn',
       allowedValues: ['enforce', 'warn']
+    },
+    'branch-strategy': {
+      description:
+        'Branch-aware sync strategy. legacy (default) keeps branch-blind behavior for non-fork runs; fork PRs are always gated. publish-gate restricts canonical writes to the canonical branch and skips repo-sync on other branches; preview additionally maintains suffixed per-branch preview asset sets.',
+      required: false,
+      default: 'legacy',
+      allowedValues: ['legacy', 'preview', 'publish-gate']
+    },
+    'canonical-branch': {
+      description:
+        'Explicit canonical branch (the sole writer of canonical assets and tracked state). Defaults to the provider-resolved default branch; required on providers without a default-branch variable (Bitbucket, Azure DevOps) when branch-strategy is not legacy.',
+      required: false
+    },
+    'channels': {
+      description:
+        'Comma-separated channel map for long-lived promotion branches, e.g. "develop=DEV, staging=STAGE, release/*=RC". Channel branches maintain prefix-named parallel asset sets and never mutate canonical assets.',
+      required: false
+    },
+    'preview-ttl': {
+      description:
+        'Sliding TTL in days for preview asset sets (refreshed on every successful preview sync; the retention contract of last resort when no provider credential is available for branch-existence checks).',
+      required: false,
+      default: '30'
     },
     'github-token': {
       description: 'GitHub token used for repo variable persistence and commits.',
@@ -258,6 +346,11 @@ export const postmanRepoSyncActionContract: {
       description: 'Spec UID from bootstrap, persisted into .postman/resources.yaml cloudResources.',
       required: false
     },
+    'spec-content-changed': {
+      description: 'Whether bootstrap changed canonical spec content; controls final native Spec Hub tag publication.',
+      required: false,
+      default: 'true'
+    },
     'spec-path': {
       description: 'Optional repo-root-relative path to the local spec file for resources/workflows metadata.',
       required: false
@@ -294,6 +387,18 @@ export const postmanRepoSyncActionContract: {
     'mock-url': {
       description: 'Created or reused mock server URL.'
     },
+    'mock-visibility': {
+      description: 'Authoritatively observed mock visibility: public or private.'
+    },
+    'mock-auth-required': {
+      description: 'Whether the collection runner must supply postmanPrivateMockApiKey at runtime.'
+    },
+    'mock-environment-uid': {
+      description: 'Dedicated manual-validation environment UID when mock-environment-enabled succeeds.'
+    },
+    'mock-environment-status': {
+      description: 'Whether the optional manual-validation mock environment succeeded, was skipped, or failed.'
+    },
     'monitor-id': {
       description: 'Created or reused smoke monitor ID.'
     },
@@ -302,6 +407,18 @@ export const postmanRepoSyncActionContract: {
     },
     'commit-sha': {
       description: 'Commit SHA produced by repo-write-mode, if any.'
+    },
+    'sync-status': {
+      description: 'Branch-aware sync status: synced, skipped-branch-gate, or empty under a non-fork branch-strategy legacy run.'
+    },
+    'branch-decision': {
+      description: 'Serialized BranchDecision JSON for downstream actions (also exported as POSTMAN_BRANCH_DECISION).'
+    },
+    'spec-version-tag': {
+      description: 'Native Spec Hub version tag created after successful canonical repo-sync finalization.'
+    },
+    'spec-version-url': {
+      description: 'Read-only URL for the tagged Spec Hub snapshot.'
     }
   },
   behavior: {
@@ -309,7 +426,7 @@ export const postmanRepoSyncActionContract: {
       'Create or update Postman environments from runtime URLs.',
       'Associate Postman environments to system environments through Postman integration APIs.',
       'Create mock servers and smoke monitors from generated collections.',
-      'Export Postman collections in the Collection v3 multi-file YAML directory structure under `postman/collections/` (e.g., `<name>/collection.yaml`, nested folder and request YAML files), and export environments plus `.postman/resources.yaml` into the repository.',
+      'Export Postman collections in the Collection v3 multi-file YAML directory structure under `postman/collections/` (canonical `.resources/definition.yaml` plus request/resource YAML files), and export environments plus `.postman/resources.yaml` into the repository.',
       'Link the Postman workspace to the repository (GitHub or GitLab) through Postman integration APIs.',
       'Commit synced artifacts and push them back to the current checked out ref.'
     ],
@@ -322,24 +439,12 @@ export const postmanRepoSyncActionContract: {
 };
 
 export function resolveCurrentRef(options: ExecutionPlanOptions): string {
-  if (String(options.repoWriteMode ?? '').trim() !== 'commit-and-push') {
-    return '';
-  }
-
-  const candidates = [
-    options.currentRef,
-    options.githubHeadRef,
-    options.githubRefName
-  ];
-
-  for (const candidate of candidates) {
-    const trimmed = String(candidate ?? '').trim();
-    if (trimmed) {
-      return trimmed;
-    }
-  }
-
-  return '';
+  return resolveRepoMutationCurrentRef({
+    currentRef: options.currentRef,
+    githubHeadRef: options.githubHeadRef,
+    githubRefName: options.githubRefName,
+    repoWriteMode: options.repoWriteMode ?? ''
+  });
 }
 
 export function createExecutionPlan(
@@ -368,6 +473,10 @@ export function createExecutionPlan(
     outputs: {
       'environment-uids-json': '{}',
       'mock-url': '',
+      'mock-visibility': '',
+      'mock-auth-required': 'false',
+      'mock-environment-uid': '',
+      'mock-environment-status': 'skipped',
       'monitor-id': '',
       'repo-sync-summary-json': JSON.stringify({
         artifactDir: postmanRepoSyncActionContract.defaults.artifactDir,

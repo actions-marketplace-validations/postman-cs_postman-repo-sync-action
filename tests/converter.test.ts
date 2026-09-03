@@ -1,13 +1,19 @@
 import { mkdtempSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  computeArtifactDigest,
   convertAndSplitAnyCollection,
   convertAndSplitCollection,
-  convertAndSplitV3Collection
+  convertAndSplitV3Collection,
+  convertV2CollectionToV3Collection
 } from '../src/postman-v3/converter.js';
+import {
+  PRIVATE_MOCK_AUTH_ROOT_SCRIPT,
+  PRIVATE_MOCK_AUTH_ROOT_TYPE
+} from '../src/lib/postman/private-mock-auth-script.js';
 
 const tmpDirs: string[] = [];
 function freshDir(): string {
@@ -71,6 +77,25 @@ const v2Collection = {
 };
 
 describe('convertAndSplitCollection (v2 -> canonical v3)', () => {
+  it('projects a populated Sync root event into the exact managed v3 hook', () => {
+    const v3 = convertV2CollectionToV3Collection({
+      ...v2Collection,
+      event: [{
+        listen: 'prerequest',
+        script: {
+          type: 'text/javascript',
+          exec: PRIVATE_MOCK_AUTH_ROOT_SCRIPT.split('\n')
+        }
+      }]
+    });
+
+    expect(v3.scripts).toEqual([{
+      type: PRIVATE_MOCK_AUTH_ROOT_TYPE,
+      code: PRIVATE_MOCK_AUTH_ROOT_SCRIPT,
+      language: 'text/javascript'
+    }]);
+  });
+
   it('emits the canonical v3 layout, never the legacy collection.yaml/type dialect', async () => {
     const dir = freshDir();
     await convertAndSplitCollection(v2Collection, dir);
@@ -149,6 +174,29 @@ describe('convertAndSplitV3Collection (v3 export -> v3, no v2 round-trip)', () =
     // owner prefix on the request id is stripped (matches the v2->v3 path)
     expect(req).not.toContain('99-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
   });
+
+  it('passes collection-root gateway script types through to definition.yaml unchanged', async () => {
+    const dir = freshDir();
+    await convertAndSplitV3Collection(
+      {
+        id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        name: 'Root Scripts',
+        $kind: 'collection',
+        scripts: [
+          {
+            type: 'http:beforeRequest',
+            code: "console.log('root hook');",
+            language: 'text/javascript'
+          }
+        ],
+        items: []
+      },
+      dir
+    );
+    const def = readFileSync(join(dir, '.resources', 'definition.yaml'), 'utf8');
+    expect(def).toContain('type: http:beforeRequest');
+    expect(def).not.toMatch(/^[ ]{2}- type: beforeRequest$/m);
+  });
 });
 
 describe('convertAndSplitAnyCollection (auto-detect)', () => {
@@ -166,5 +214,61 @@ describe('convertAndSplitAnyCollection (auto-detect)', () => {
       dir
     );
     expect(existsSync(join(dir, '.resources', 'definition.yaml'))).toBe(true);
+  });
+});
+
+describe('stale artifact removal on re-sync', () => {
+  it('deletes files that existed before but are not re-emitted by the current write', async () => {
+    const dir = freshDir();
+    await convertAndSplitCollection(v2Collection, dir);
+    const first = walk(dir);
+    expect(first.some((f) => f.endsWith('Get thing.request.yaml'))).toBe(true);
+
+    // Second sync: upstream dropped 'Folder A' (and its 'Get thing' request).
+    const shrunk = {
+      ...v2Collection,
+      item: (v2Collection.item as Array<Record<string, unknown>>).filter(
+        (i) => i.name !== 'Folder A'
+      )
+    };
+    await convertAndSplitCollection(shrunk, dir);
+
+    const after = walk(dir);
+    // The removed request's yaml must be gone — the on-disk tree is a mirror,
+    // not an additive union.
+    expect(after.some((f) => f.endsWith('Get thing.request.yaml'))).toBe(false);
+    // The surviving request is still present.
+    expect(after.some((f) => f.endsWith('Create thing.request.yaml'))).toBe(true);
+    // The now-empty 'Folder A' directory is pruned.
+    expect(after.some((f) => f.includes(`${sep}Folder A${sep}`))).toBe(false);
+  });
+
+  it('leaves the tree untouched when the same collection is written twice', async () => {
+    const dir = freshDir();
+    await convertAndSplitCollection(v2Collection, dir);
+    const first = walk(dir).sort();
+    await convertAndSplitCollection(v2Collection, dir);
+    const second = walk(dir).sort();
+    expect(second).toEqual(first);
+  });
+});
+
+describe('computeArtifactDigest cross-package wire-format golden', () => {
+  it('matches the bootstrap local-collection-artifacts golden constant', () => {
+    // Identical constant is asserted in
+    // cse/postman-bootstrap-action/tests/local-collection-artifacts.test.ts
+    // to pin the cross-action digest wire format against drift.
+    expect(
+      computeArtifactDigest([
+        {
+          relative: 'postman/collections/demo/request.yaml',
+          bytes: '$kind: Request\nname: r1\n'
+        },
+        {
+          relative: 'postman/collections/demo/.resources/definition.yaml',
+          bytes: '$kind: Definition\nname: demo\n'
+        }
+      ])
+    ).toBe('ca388562133f1214ae6662ea655da203221bfcb914a4e42eecab7b8b28458674');
   });
 });

@@ -19,6 +19,7 @@ function createInputs(overrides: Partial<ResolvedInputs> = {}): ResolvedInputs {
     baselineCollectionId: 'col-baseline',
     smokeCollectionId: 'col-smoke',
     contractCollectionId: 'col-contract',
+    onboardingScope: 'full',
     collectionSyncMode: 'refresh',
     specSyncMode: 'update',
     releaseLabel: undefined,
@@ -42,6 +43,8 @@ function createInputs(overrides: Partial<ResolvedInputs> = {}): ResolvedInputs {
     postmanApiKey: 'pmak-test',
     postmanAccessToken: 'access-token-xyz',
     credentialPreflight: 'warn',
+    branchStrategy: 'legacy',
+  previewTtlDays: 30,
     githubToken: '',
     ghFallbackToken: '',
     ciWorkflowBase64: '',
@@ -51,6 +54,8 @@ function createInputs(overrides: Partial<ResolvedInputs> = {}): ResolvedInputs {
     orgMode: false,
     monitorId: '',
     mockUrl: '',
+    mockVisibility: 'public',
+    mockEnvironmentEnabled: false,
     monitorCron: '',
     sslClientCert: '',
     sslClientKey: '',
@@ -64,8 +69,10 @@ function createInputs(overrides: Partial<ResolvedInputs> = {}): ResolvedInputs {
     postmanStack: 'prod',
     postmanApiBase: 'https://api.getpostman.com',
     postmanBifrostBase: 'https://bifrost-premium-https-v4.gw.postman.com',
+    postmanFallbackBase: 'https://go.postman.co/_api',
     postmanCliInstallUrl: 'https://dl-cli.pstmn.io/install/unix.sh',
     postmanIapubBase: 'https://iapub.postman.co',
+    secretsResolverProvider: 'none',
     ...overrides
   };
 }
@@ -90,10 +97,18 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('createRepoSyncDependencies access-token-primary routing', () => {
   it('routes mock + monitor asset ops through the gateway when an access token is present', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
       const u = String(url);
       if (u.includes('/ws/proxy')) {
-        return jsonResponse({ id: 'mock-uuid', url: 'https://mock-uuid.mock.pstmn.io' });
+        const request = JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>;
+        if (request.method === 'get') return jsonResponse([]);
+        return jsonResponse({
+          id: 'mock-uuid',
+          name: 'm',
+          collection: 'col-1',
+          url: 'https://mock-uuid.mock.pstmn.io',
+          published: true
+        });
       }
       return jsonResponse({}, { status: 500 });
     });
@@ -105,8 +120,9 @@ describe('createRepoSyncDependencies access-token-primary routing', () => {
       { apiKey: 'pmak-test', teamId: '10490519' },
       factory
     );
+    expect(deps.postman.configurePrivateMockRuntimeAuth).toBeTypeOf('function');
 
-    const result = await deps.postman.createMock('ws-123', 'm', 'col-1', '');
+    const result = await deps.postman.createMock('ws-123', 'm', 'col-1', '', 'public');
     expect(result.uid).toBe('mock-uuid');
 
     const call = fetchMock.mock.calls[0];
@@ -119,10 +135,16 @@ describe('createRepoSyncDependencies access-token-primary routing', () => {
   });
 
   it('routes environment create through the gateway sync service when an access token is present', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (url) => {
-      const u = String(url);
-      if (u.includes('/ws/proxy')) {
-        return jsonResponse({ data: { uid: 'env-1' } });
+    // createEnvironment discovers first (list), then imports — so the list call
+    // returns the empty shape and the import POST returns the created entity.
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const env = JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>;
+      const path = String(env.path ?? '');
+      if (path.startsWith('/list/environment')) {
+        return jsonResponse({ data: [] });
+      }
+      if (path.startsWith('/environment/import')) {
+        return jsonResponse({ data: { id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', owner: '10490519' } });
       }
       return jsonResponse({}, { status: 500 });
     });
@@ -135,15 +157,20 @@ describe('createRepoSyncDependencies access-token-primary routing', () => {
       factory
     );
 
-    const uid = await deps.postman.createEnvironment('ws-123', 'prod', []);
-    expect(uid).toBe('env-1');
+    const envUid = await deps.postman.createEnvironment('ws-123', 'prod', []);
+    expect(typeof envUid).toBe('string');
+    expect(envUid).toMatch(/^10490519-/);
 
-    const call = fetchMock.mock.calls[0];
-    expect(String(call[0])).toContain('/ws/proxy');
-    const headers = (call[1] as RequestInit).headers as Record<string, string>;
+    const proxyCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('/ws/proxy'));
+    const createCall = proxyCalls.find((c) => {
+      const env = JSON.parse(String((c[1] as RequestInit).body)) as Record<string, unknown>;
+      return env.method === 'post' && String(env.path ?? '').includes('/environment/import?');
+    });
+    expect(createCall).toBeDefined();
+    const headers = (createCall![1] as RequestInit).headers as Record<string, string>;
     expect(headers['x-access-token']).toBe('access-token-xyz');
     expect(headers['X-Api-Key']).toBeUndefined();
-    const proxied = JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>;
+    const proxied = JSON.parse(String((createCall![1] as RequestInit).body)) as Record<string, unknown>;
     expect(proxied.service).toBe('sync');
     expect(String(proxied.path)).toContain('/environment/import?workspace=ws-123');
   });
@@ -159,5 +186,22 @@ describe('createRepoSyncDependencies access-token-primary routing', () => {
         factory
       )
     ).toThrow(/postman-access-token is required/);
+  });
+});
+
+describe('createRepoSyncDependencies production capability wiring', () => {
+  // The orchestrator guards monitor reuse on method presence (e.g. rebindMonitorByName &&
+  // ...). A missing factory registration silently falls through to createMonitor;
+  // unit tests that stub postman cannot catch the omission.
+  it('wires every guarded postman monitor capability into the production dependencies', () => {
+    const { factory } = factories();
+    const deps = createRepoSyncDependencies(
+      createInputs(),
+      { apiKey: 'pmak-test', teamId: '10490519' },
+      factory
+    );
+    expect(deps.postman.rebindMonitorByName).toBeTypeOf('function');
+    expect(deps.postman.findMonitorByCollection).toBeTypeOf('function');
+    expect(deps.postman.monitorExists).toBeTypeOf('function');
   });
 });

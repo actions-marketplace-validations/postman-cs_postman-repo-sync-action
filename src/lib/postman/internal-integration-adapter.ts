@@ -1,12 +1,28 @@
-import { HttpError } from '../http-error.js';
+import { HttpError, type AccessTokenGatewayClient } from '@postman-cs/automation-core';
 import { createSecretMasker, type SecretMasker } from '../secrets.js';
 import { POSTMAN_ENDPOINT_PROFILES } from './base-urls.js';
 import { getMemoizedSessionIdentity } from './credential-identity.js';
 import { adviseFromHttpError, type ErrorAdviceContext } from './error-advice.js';
+import { defaultPostmanAppVersionProvider, type PostmanAppVersionProvider } from './app-version.js';
 
 export interface GovernanceAssociation {
   envUid: string;
   systemEnvId: string;
+}
+
+export type WorkspaceForRepoResult =
+  | { state: 'free' }
+  | { state: 'linked-visible'; workspace: { id: string; name?: string } }
+  | { state: 'linked-invisible'; workspaceId: string }
+  | { state: 'unknown'; reason: string };
+
+export interface ConnectWorkspaceToRepositoryOptions {
+  /**
+   * When true, a POST duplicate-link conflict against a different workspace
+   * is treated as a preflight race (`REPOSITORY_LINK_CONFLICT_UNRESOLVED`)
+   * instead of the reactive visibility-probe messaging.
+   */
+  preflightWasFree?: boolean;
 }
 
 export interface InternalIntegrationAdapterOptions {
@@ -26,6 +42,9 @@ export interface InternalIntegrationAdapterOptions {
   secretMasker?: SecretMasker;
   teamId: string;
   workerBaseUrl?: string;
+  /** First-party gateway used by the default api-catalog association route. */
+  gateway?: AccessTokenGatewayClient;
+  appVersionProvider?: PostmanAppVersionProvider;
 }
 
 export interface InternalIntegrationAdapter {
@@ -35,11 +54,16 @@ export interface InternalIntegrationAdapter {
   ): Promise<void>;
   connectWorkspaceToRepository(
     workspaceId: string,
-    repoUrl: string
+    repoUrl: string,
+    options?: ConnectWorkspaceToRepositoryOptions
   ): Promise<void>;
   createApiKey(
     name: string
   ): Promise<string>;
+  findWorkspaceForRepo(
+    repoUrl: string,
+    path?: string
+  ): Promise<WorkspaceForRepoResult>;
 }
 
 /**
@@ -73,6 +97,8 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
   private readonly secretMasker: SecretMasker;
   private readonly teamId: string;
   private readonly workerBaseUrl: string;
+  private readonly gateway?: AccessTokenGatewayClient;
+  private readonly appVersionProvider: PostmanAppVersionProvider;
 
   constructor(options: InternalIntegrationAdapterOptions) {
     this.accessToken = String(options.accessToken || '').trim();
@@ -87,6 +113,8 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
       options.workerBaseUrl ||
         'https://catalog-admin.postman-account2009.workers.dev'
     ).replace(/\/+$/, '');
+    this.gateway = options.gateway;
+    this.appVersionProvider = options.appVersionProvider ?? defaultPostmanAppVersionProvider;
     this.secretMasker =
       options.secretMasker ?? createSecretMasker([this.accessToken]);
   }
@@ -97,7 +125,7 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
   }
 
   /** Build Bifrost proxy headers. Only includes x-entity-team-id for org-mode teams. */
-  private bifrostHeaders(): Record<string, string> {
+  private async bifrostHeaders(): Promise<Record<string, string>> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'x-access-token': this.currentToken()
@@ -105,6 +133,8 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
     if (this.teamId && this.orgMode) {
       headers['x-entity-team-id'] = this.teamId;
     }
+    const appVersion = await this.appVersionProvider.get();
+    if (appVersion) headers['x-app-version'] = appVersion;
     return headers;
   }
 
@@ -122,11 +152,83 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
     };
   }
 
+  /**
+   * One-line non-fatal preflight reason: operation + entity (repo/path) + cause +
+   * operator action. Secrets are redacted via secretMasker, then CR/LF and other
+   * line-breaking whitespace are collapsed to spaces so CI logs stay one line.
+   * Display-only: does not alter request repoUrl/path or probe classification.
+   */
+  private unknownFilesystemLookupReason(
+    repoUrl: string,
+    fsPath: string,
+    cause: string
+  ): string {
+    return this.secretMasker(
+      `filesystem lookup for repository ${repoUrl} path ${fsPath} ${cause}; verify Bifrost connectivity/credentials then rerun`
+    ).replace(/[\r\n\v\f\u2028\u2029]+/g, ' ');
+  }
+
   async associateSystemEnvironments(
     workspaceId: string,
     associations: GovernanceAssociation[]
   ): Promise<void> {
     if (associations.length === 0) {
+      return;
+    }
+
+    const mode = process.env.POSTMAN_SYSTEM_ENV_ASSOCIATION_MODE ?? 'direct';
+    if (mode !== 'direct' && mode !== 'worker') {
+      throw new Error('POSTMAN_SYSTEM_ENV_ASSOCIATION_MODE must be direct or worker');
+    }
+    if (mode === 'direct') {
+      if (!this.gateway) {
+        throw new Error('Direct system-environment association requires the access-token gateway');
+      }
+      const groups = new Map<string, Set<string>>();
+      for (const association of associations) {
+        const systemEnvId = String(association.systemEnvId || '').trim();
+        const uid = String(association.envUid || '').trim();
+        if (!systemEnvId || !uid) continue;
+        const key = `${systemEnvId}\u0000${workspaceId}`;
+        const uids = groups.get(key) ?? new Set<string>();
+        uids.add(uid);
+        groups.set(key, uids);
+      }
+      for (const [key, uids] of [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        const [systemEnvironmentId, groupedWorkspaceId] = key.split('\u0000');
+        const postmanEnvironmentIds = [...uids].sort();
+        let response: { success?: unknown; data?: unknown } | null;
+        try {
+          response = await this.gateway.requestJson<{
+            success?: unknown;
+            data?: unknown;
+          }>({
+            service: 'api-catalog',
+            method: 'post',
+            path: '/api/system-envs/associations',
+            body: {
+              systemEnvironmentId,
+              workspaceEntries: [{ workspaceId: groupedWorkspaceId, postmanEnvironmentIds }]
+            },
+            fallback: 'none'
+          }, { retryTransient: true });
+        } catch (error) {
+          if (error instanceof HttpError) {
+            throw adviseFromHttpError(error, this.adviceContext('system environment association')) ?? error;
+          }
+          throw error;
+        }
+        if (!response || response.success !== true) {
+          throw new Error('SYSTEM_ENV_ASSOCIATION_INCOMPLETE');
+        }
+        if (response.data !== undefined) {
+          if (!Array.isArray(response.data)) throw new Error('SYSTEM_ENV_ASSOCIATION_INCOMPLETE');
+          const seen = new Set(response.data.filter((row): row is Record<string, unknown> => !!row && typeof row === 'object').map((row) => `${row.systemEnvironmentId}\u0000${row.workspaceId}\u0000${row.postmanEnvironmentId}`));
+          if (!postmanEnvironmentIds.every((uid) => seen.has(`${systemEnvironmentId}\u0000${groupedWorkspaceId}\u0000${uid}`))) {
+            throw new Error('SYSTEM_ENV_ASSOCIATION_INCOMPLETE');
+          }
+        }
+      }
       return;
     }
 
@@ -167,9 +269,133 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
     }
   }
 
+  /**
+   * Probe who (if anyone) already owns the global `(repo, path)` filesystem
+   * link. Non-fatal: unexpected statuses / network errors yield `unknown` so
+   * callers can proceed and rely on reactive POST conflict handling.
+   *
+   * Bifrost states (FileSystemController.fetchWorkspaceForFileSystem):
+   *   - 200 + data null  -> free
+   *   - 200 + data       -> linked-visible (workspace payload)
+   *   - 403 + error.meta.workspaceId -> linked-invisible
+   *   - 200 + error.meta.workspaceId -> linked-invisible (proxy envelope)
+   */
+  async findWorkspaceForRepo(
+    repoUrl: string,
+    path = '/'
+  ): Promise<WorkspaceForRepoResult> {
+    const fsPath = path && path.trim() ? path.trim() : '/';
+    const url = `${this.bifrostBaseUrl}/ws/proxy`;
+    const payload = {
+      service: 'workspaces',
+      method: 'GET',
+      path: `/workspaces/filesystem?repo=${encodeURIComponent(repoUrl)}&path=${encodeURIComponent(fsPath)}`
+    };
+
+    try {
+      const response = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: await this.bifrostHeaders(),
+        body: JSON.stringify(payload)
+      });
+
+      let parsed: {
+        data?: { id?: unknown; name?: unknown } | null;
+        error?: { meta?: { workspaceId?: unknown }; name?: unknown };
+      } = {};
+      try {
+        parsed = (await response.json()) as typeof parsed;
+      } catch {
+        return {
+          state: 'unknown',
+          reason: this.unknownFilesystemLookupReason(
+            repoUrl,
+            fsPath,
+            `returned non-JSON body (HTTP ${response.status})`
+          )
+        };
+      }
+
+      // Bifrost may surface an invisible owner as a direct 403 or as an outer
+      // HTTP 200 proxy envelope. Detect error.meta.workspaceId before free/ok
+      // classification so a 200 + null data body is never misread as free.
+      const errorMetaWorkspaceId =
+        typeof parsed?.error?.meta?.workspaceId === 'string' &&
+        parsed.error.meta.workspaceId.trim()
+          ? parsed.error.meta.workspaceId.trim()
+          : undefined;
+      if (errorMetaWorkspaceId) {
+        return { state: 'linked-invisible', workspaceId: errorMetaWorkspaceId };
+      }
+
+      if (response.ok) {
+        if (parsed?.data == null) {
+          return { state: 'free' };
+        }
+        const id =
+          typeof parsed.data.id === 'string' ? parsed.data.id.trim() : '';
+        if (!id) {
+          return {
+            state: 'unknown',
+            reason: this.unknownFilesystemLookupReason(
+              repoUrl,
+              fsPath,
+              'returned 200 without a workspace id'
+            )
+          };
+        }
+        const name =
+          typeof parsed.data.name === 'string' && parsed.data.name.trim()
+            ? parsed.data.name.trim()
+            : undefined;
+        return {
+          state: 'linked-visible',
+          workspace: name ? { id, name } : { id }
+        };
+      }
+
+      if (response.status === 403) {
+        const workspaceId = extractDuplicateWorkspaceId(
+          JSON.stringify(parsed)
+        );
+        if (workspaceId) {
+          return { state: 'linked-invisible', workspaceId };
+        }
+        return {
+          state: 'unknown',
+          reason: this.unknownFilesystemLookupReason(
+            repoUrl,
+            fsPath,
+            'returned 403 without error.meta.workspaceId'
+          )
+        };
+      }
+
+      return {
+        state: 'unknown',
+        reason: this.unknownFilesystemLookupReason(
+          repoUrl,
+          fsPath,
+          `returned HTTP ${response.status}`
+        )
+      };
+    } catch (error) {
+      const cause = error instanceof Error ? error.message : String(error);
+      return {
+        state: 'unknown',
+        reason: this.unknownFilesystemLookupReason(
+          repoUrl,
+          fsPath,
+          `failed: ${cause}`
+        )
+      };
+    }
+  }
+
   async connectWorkspaceToRepository(
     workspaceId: string,
-    repoUrl: string
+    repoUrl: string,
+    options?: ConnectWorkspaceToRepositoryOptions
   ): Promise<void> {
     const url = `${this.bifrostBaseUrl}/ws/proxy`;
     const payload = {
@@ -183,7 +409,7 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
       }
     };
 
-    const headers = this.bifrostHeaders();
+    const headers = await this.bifrostHeaders();
 
     const response = await this.fetchImpl(url, {
       method: 'POST',
@@ -214,6 +440,11 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
           // loudly with whatever identity can be resolved.
           const existingWorkspaceId = extractDuplicateWorkspaceId(body);
           if (existingWorkspaceId && existingWorkspaceId !== workspaceId) {
+            if (options?.preflightWasFree) {
+              throw new Error(
+                `REPOSITORY_LINK_CONFLICT_UNRESOLVED: Preflight found no active owner, but link creation reported workspace ${existingWorkspaceId}. Stop and contact Postman support; do not alter the repository URL.`
+              );
+            }
             throw new Error(
               await this.describeWorkspaceLinkConflict(existingWorkspaceId, workspaceId, repoUrl)
             );
@@ -256,7 +487,7 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
     try {
       const response = await this.fetchImpl(`${this.bifrostBaseUrl}/ws/proxy`, {
         method: 'POST',
-        headers: this.bifrostHeaders(),
+        headers: await this.bifrostHeaders(),
         body: JSON.stringify({
           service: 'workspaces',
           method: 'GET',
@@ -320,7 +551,7 @@ class BifrostInternalIntegrationAdapter implements InternalIntegrationAdapter {
 
   async createApiKey(name: string): Promise<string> {
     const url = `${this.bifrostBaseUrl}/ws/proxy`;
-    const headers = this.bifrostHeaders();
+    const headers = await this.bifrostHeaders();
 
     const payload = {
       service: 'identity',

@@ -1,23 +1,40 @@
 import * as core from '@actions/core';
 import * as exec from '@actions/exec';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync
 } from 'node:fs';
 import * as path from 'node:path';
 import { dump as dumpYaml, load as loadYaml } from 'js-yaml';
+import sodium from 'libsodium-wrappers';
+// @ts-expect-error postman-collection does not declare this internal registry.
+import dynamicVariables from 'postman-collection/lib/superstring/dynamic-variables';
 
-import { convertAndSplitAnyCollection } from './postman-v3/converter.js';
-import { getCiWorkflowTemplate, renderCiWorkflowTemplate } from './lib/ci-workflow-template.js';
+import {
+  appendArtifactDigestFileStreaming,
+  ArtifactDigestStreamError,
+  convertAndSplitAnyCollection,
+  convertV2CollectionToV3Collection
+} from './postman-v3/converter.js';
+import { getCiWorkflowTemplate, renderCiWorkflowTemplate, renderGcWorkflowTemplate } from './lib/ci-workflow-template.js';
 import { RepoMutationService, resolveCurrentRef } from './lib/github/repo-mutation.js';
 import { detectRepoContext, type GitProvider } from './lib/repo/context.js';
-import { createTelemetryContext } from '@postman-cse/automation-telemetry-core';
+import {
+  actionSink,
+  createLogger,
+  createTelemetryContext,
+  parseSecretsResolverProvider,
+  secretsResolverEnvironmentKeys,
+  type Logger,
+  type SecretsResolverProvider
+} from '@postman-cs/automation-core';
 import { resolveActionVersion } from './action-version.js';
 import {
   createInternalIntegrationAdapter,
@@ -36,37 +53,78 @@ import {
   runCredentialPreflight,
   type PreflightMode
 } from './lib/postman/credential-identity.js';
-import { HttpError } from './lib/http-error.js';
+import { AccessTokenGatewayClient, HttpError, retry } from '@postman-cs/automation-core';
 import { postmanRepoSyncActionContract } from './contracts.js';
 import { PostmanAssetsClient } from './lib/postman/postman-assets-client.js';
-import { PostmanGatewayAssetsClient } from './lib/postman/postman-gateway-assets-client.js';
+import {
+  MockContractError,
+  PostmanGatewayAssetsClient,
+  requireMockVisibility,
+  type MockRecord,
+  type RequestedMockVisibility,
+  PRIVATE_MOCK_AUTH_VARIABLE
+} from './lib/postman/postman-gateway-assets-client.js';
+import {
+  applyPrivateMockArtifactNodeCleanup,
+  applyPrivateMockExportCleanup,
+  isPrivateMockLegacyExportCleanupEnabled,
+  verifyPrivateMockRootHook
+} from './lib/postman/private-mock-export-cleanup.js';
+import {
+  isManagedPrivateMockAuthRootHook,
+  PRIVATE_MOCK_AUTH_ROOT_SCRIPT,
+  PRIVATE_MOCK_AUTH_ROOT_TYPE
+} from './lib/postman/private-mock-auth-script.js';
 import { AccessTokenProvider, mintAccessTokenIfNeeded } from './lib/postman/token-provider.js';
-import { AccessTokenGatewayClient } from './lib/postman/gateway-client.js';
+import { defaultPostmanAppVersionProvider } from './lib/postman/app-version.js';
 import {
   createMutableSecretMasker,
   createSecretMasker,
   type SecretMasker
 } from './lib/secrets.js';
 import { validateCertMaterial } from './lib/ssl-validation.js';
+import {
+  BRANCH_DECISION_ENV,
+  channelAssetName,
+  parseChannelRules,
+  previewAssetName,
+  parseAssetMarker,
+  resolveBranchIdentity,
+  buildBranchSlug,
+  resolveEffectiveBranchDecision,
+  serializeBranchDecision,
+  type AssetMarker,
+  type BranchDecision,
+  type BranchStrategy
+} from './lib/repo/branch-decision.js';
+import { activateWorkingDirectory } from './lib/working-directory.js';
 
 type EnvironmentValues = {
   key: string;
   value: string;
-  type: string;
+  type: 'default' | 'secret';
+  enabled?: boolean;
 }[];
 
 type Status = 'success' | 'skipped' | 'failed';
+export type CiRunnerOs = 'linux' | 'windows';
 
 export interface ResolvedInputs {
+  workingDirectory?: string;
   projectName: string;
   workspaceId: string;
   baselineCollectionId: string;
   smokeCollectionId: string;
   contractCollectionId: string;
+  onboardingScope: 'full' | 'spec-only';
+  /** Optional digest-bound prebuilt collection manifest JSON from bootstrap. */
+  prebuiltCollectionsJson?: string;
   collectionSyncMode: 'refresh' | 'version';
   specSyncMode: 'update' | 'version';
   releaseLabel?: string;
   environments: string[];
+  /** Complete desired values for rich entries in environments-json, keyed by slug. */
+  environmentDefinitions?: Record<string, EnvironmentValues>;
   repoUrl: string;
   integrationBackend: string;
   workspaceLinkEnabled: boolean;
@@ -84,23 +142,33 @@ export interface ResolvedInputs {
   postmanApiKey: string;
   postmanAccessToken: string;
   credentialPreflight: PreflightMode;
+  branchStrategy: BranchStrategy;
+  canonicalBranch?: string;
+  channels?: string;
+  /** Sliding preview TTL in days (plan §6.5 rule 3). Default 30. */
+  previewTtlDays: number;
   adoToken: string;
   githubToken: string;
   ghFallbackToken: string;
   provider: GitProvider;
   ciWorkflowBase64: string;
   generateCiWorkflow: boolean;
+  generateCiWorkflowDefaulted?: boolean;
+  ciRunnerOs?: CiRunnerOs;
   monitorType: string;
   ciWorkflowPath: string;
   orgMode: boolean;
   monitorId: string;
   mockUrl: string;
+  mockVisibility: RequestedMockVisibility;
+  mockEnvironmentEnabled: boolean;
   monitorCron: string;
   sslClientCert: string;
   sslClientKey: string;
   sslClientPassphrase: string;
   sslExtraCaCerts: string;
   specId: string;
+  specContentChanged?: boolean;
   specPath: string;
   teamId: string;
   repository: string;
@@ -108,8 +176,13 @@ export interface ResolvedInputs {
   postmanStack: PostmanStack;
   postmanApiBase: string;
   postmanBifrostBase: string;
+  postmanFallbackBase: string;
+  postmanWorkerBase?: string;
   postmanCliInstallUrl: string;
+  postmanCliWindowsInstallUrl?: string;
   postmanIapubBase: string;
+  /** Cloud secret store the generated environments seed credential slots for. */
+  secretsResolverProvider: SecretsResolverProvider;
 }
 
 interface RepoSyncOutputs {
@@ -119,14 +192,24 @@ interface RepoSyncOutputs {
   'environment-sync-status': Status;
   'environment-uids-json': string;
   'mock-url': string;
+  'mock-visibility': string;
+  'mock-auth-required': string;
+  'mock-environment-uid': string;
+  'mock-environment-status': Status;
   'monitor-id': string;
   'repo-sync-summary-json': string;
   'commit-sha': string;
+  'sync-status': string;
+  'branch-decision': string;
+  'spec-version-tag': string;
+  'spec-version-url': string;
 }
 
 interface CoreLike {
   getInput(name: string, options?: { required?: boolean }): string;
   info(message: string): void;
+  /** Optional: GitHub Actions surfaces this in the job summary. Test doubles and the CLI reporter may omit it. */
+  notice?(message: string): void;
   setFailed(message: string): void;
   setOutput(name: string, value: string): void;
   setSecret(secret: string): void;
@@ -143,7 +226,13 @@ export interface ExecLike {
 
 export interface RepoSyncDependencies {
   teamId?: string;
-  core: Pick<CoreLike, 'info' | 'setOutput' | 'warning'>;
+  core: Pick<CoreLike, 'info' | 'setOutput' | 'warning' | 'notice'>;
+  /**
+   * Structured diagnostics. Injected by tests; otherwise built over `core` when
+   * the run starts. Each long-running stage runs inside a phase on this logger,
+   * so a failed run names the operation that was in flight.
+   */
+  logger?: Logger;
   postman: Pick<
     PostmanGatewayAssetsClient,
     | 'createEnvironment'
@@ -156,19 +245,161 @@ export interface RepoSyncDependencies {
     | 'listMocks'
     | 'monitorExists'
     | 'mockExists'
+    | 'findEnvironmentByName'
     | 'findMonitorByCollection'
     | 'findMockByCollection'
     | 'runMonitor'
-  >;
+    | 'listEnvironments'
+    | 'deleteEnvironment'
+    | 'deleteMock'
+    | 'deleteMonitor'
+  > & Partial<Pick<PostmanGatewayAssetsClient, 'rebindMonitorByName' | 'configurePrivateMockRuntimeAuth' | 'deleteCollection' | 'listCollections' | 'listSpecifications' | 'getSpecContent' | 'listSpecCollections' | 'deleteSpec' | 'tagSpecVersion' | 'listSpecVersionTags'>>;
   github?: {
     getRepositoryVariable(name: string): Promise<string>;
     setRepositoryVariable(name: string, value: string): Promise<void>;
   };
   internalIntegration?: Pick<
     InternalIntegrationAdapter,
-    'associateSystemEnvironments' | 'connectWorkspaceToRepository'
+    | 'associateSystemEnvironments'
+    | 'connectWorkspaceToRepository'
+    | 'findWorkspaceForRepo'
   >;
   repoMutation?: RepoMutationService;
+  /** Optional secret masker; production wiring supplies the mutable masker from createRepoSyncDependencies. Direct tests may omit it. */
+  secretMasker?: SecretMasker;
+}
+
+/**
+ * Optional immutable context resolved by an entrypoint before execution. Direct
+ * callers may omit it and retain local branch-decision resolution.
+ */
+export interface RepoSyncExecutionContext {
+  branchDecision?: Readonly<BranchDecision>;
+}
+
+const identitySecretMasker: SecretMasker = (input) => input;
+
+function resolveRepoSyncMasker(dependencies: RepoSyncDependencies): SecretMasker {
+  return dependencies.secretMasker ?? identitySecretMasker;
+}
+
+/**
+ * The run's logger: the injected one when a caller supplied it, otherwise one
+ * built over the core facade this run already holds. Building it in one place
+ * keeps a single scrubbing scope for the whole run.
+ */
+function resolveRepoSyncLogger(dependencies: RepoSyncDependencies): Logger {
+  return (
+    dependencies.logger ??
+    createLogger({
+      sink: actionSink(dependencies.core),
+      fields: {
+        action: 'postman-repo-sync-action',
+        action_version: resolveActionVersion()
+      }
+    })
+  );
+}
+
+function causeText(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function normalizeMockUrl(value: string, source: string): string {
+  let url: URL;
+  try {
+    url = new URL(String(value || '').trim());
+  } catch {
+    throw new MockContractError(
+      `EXPLICIT_MOCK_URL_INVALID: ${source} is not a valid absolute URL`
+    );
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new MockContractError(
+      `EXPLICIT_MOCK_URL_INVALID: ${source} must be an HTTPS URL without credentials, query parameters, or a fragment`
+    );
+  }
+  url.pathname = url.pathname.replace(/\/+$/g, '') || '/';
+  return url.toString();
+}
+
+function resolveExplicitMock(
+  mocks: MockRecord[],
+  explicitUrl: string,
+  collectionUid: string,
+  environmentUid: string,
+  requestedVisibility: RequestedMockVisibility
+): MockRecord {
+  const normalized = normalizeMockUrl(explicitUrl, 'mock-url');
+  const matches = mocks.filter(
+    (mock) => normalizeMockUrl(mock.mockUrl, `mock ${mock.uid} URL`) === normalized
+  );
+  if (matches.length === 0) {
+    throw new MockContractError(
+      `EXPLICIT_MOCK_URL_NOT_FOUND: mock-url was not found in the resolved workspace mock inventory`
+    );
+  }
+  if (matches.length > 1) {
+    throw new MockContractError(
+      `EXPLICIT_MOCK_URL_AMBIGUOUS: mock-url matched multiple workspace mocks (${matches.map((mock) => mock.uid).join(', ')})`
+    );
+  }
+  const match = matches[0];
+  if (match.collection !== collectionUid) {
+    throw new MockContractError(
+      `EXPLICIT_MOCK_IDENTITY_MISMATCH: Mock ${match.uid} references collection ${match.collection || '(none)'}, expected ${collectionUid}`
+    );
+  }
+  if (match.environment !== environmentUid) {
+    throw new MockContractError(
+      `EXPLICIT_MOCK_IDENTITY_MISMATCH: Mock ${match.uid} references environment ${match.environment || '(none)'}, expected ${environmentUid}`
+    );
+  }
+  return requireMockVisibility(match, requestedVisibility);
+}
+
+function shouldRetryMockCreate(error: unknown): boolean {
+  if (error instanceof MockContractError) return false;
+  if (error instanceof HttpError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  if (error instanceof Error && error.message.startsWith('Multiple mocks match ')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Collapse CR/LF and other line-breaking sequences for CI log safety.
+ * Display-only: callers must not feed this into API/control-flow values.
+ */
+function toOneLineDisplay(value: string): string {
+  return String(value ?? '')
+    .replace(/[\r\n\u0085\u2028\u2029\v\f]+/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * One-line orchestration diagnostic: operation + concrete entity + masked cause + remediation.
+ * Masks first, then normalizes line breaks in every interpolated field.
+ */
+function formatOrchestrationIssue(params: {
+  operation: string;
+  entity: string;
+  cause: unknown;
+  remediation: string;
+  mask: SecretMasker;
+  detail?: string;
+}): string {
+  const operation = toOneLineDisplay(params.mask(params.operation));
+  const entity = toOneLineDisplay(params.mask(params.entity));
+  const maskedCause = toOneLineDisplay(params.mask(causeText(params.cause)));
+  const detail = toOneLineDisplay(params.mask(params.detail ?? ''));
+  const remediation = toOneLineDisplay(params.mask(params.remediation));
+
+  const body = `${operation} failed for ${entity}: ${maskedCause}${detail}`.replace(/[.]+$/u, '');
+  return toOneLineDisplay(`${body}. ${remediation}`);
 }
 
 export interface RepoSyncDependencyFactories {
@@ -184,6 +415,13 @@ function parseBooleanInput(value: string, defaultValue: boolean): boolean {
   return defaultValue;
 }
 
+function parseOnboardingScope(value: string): 'full' | 'spec-only' {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (!normalized) return 'full';
+  if (normalized === 'full' || normalized === 'spec-only') return normalized;
+  throw new Error(`onboarding-scope must be either full or spec-only; received "${value}"`);
+}
+
 function normalizeInputValue(value: string | undefined): string {
   return String(value ?? '').trim();
 }
@@ -192,8 +430,33 @@ export function getInput(
   name: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  const envName = `INPUT_${name.replace(/-/g, '_').toUpperCase()}`;
-  return normalizeInputValue(env[envName]);
+  const normalizedName = `INPUT_${name.replace(/-/g, '_').toUpperCase()}`;
+  const runnerName = `INPUT_${name.replace(/ /g, '_').toUpperCase()}`;
+  const normalizedRaw = env[normalizedName];
+  const runnerRaw = runnerName === normalizedName ? undefined : env[runnerName];
+  const hasNormalized = normalizedRaw !== undefined;
+  const hasRunner = runnerRaw !== undefined;
+  const normalizedValue = normalizeInputValue(normalizedRaw);
+  const runnerValue = normalizeInputValue(runnerRaw);
+
+  if (hasNormalized && hasRunner) {
+    if (normalizedValue && runnerValue && normalizedValue !== runnerValue) {
+      throw new Error(
+        `Conflicting values for ${name}: ${normalizedName}=${JSON.stringify(normalizedValue)} vs ${runnerName}=${JSON.stringify(runnerValue)}`
+      );
+    }
+  }
+
+  return normalizedValue || runnerValue;
+}
+
+export function hasInput(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const normalizedName = `INPUT_${name.replace(/-/g, '_').toUpperCase()}`;
+  const runnerName = `INPUT_${name.replace(/ /g, '_').toUpperCase()}`;
+  return (
+    env[normalizedName] !== undefined ||
+    (runnerName !== normalizedName && env[runnerName] !== undefined)
+  );
 }
 
 function parseJsonMap(raw: string): Record<string, string> {
@@ -210,13 +473,130 @@ function parseJsonMap(raw: string): Record<string, string> {
   );
 }
 
-function parseJsonArray(raw: string): string[] {
-  if (!raw.trim()) return [];
-  const parsed = JSON.parse(raw) as unknown;
-  if (!Array.isArray(parsed)) {
-    throw new Error('Expected JSON array');
+function parseEnvironmentInputs(raw: string): {
+  environments: string[];
+  definitions: Record<string, EnvironmentValues>;
+} {
+  if (!raw.trim()) return { environments: [], definitions: Object.create(null) };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('environments-json must contain valid JSON');
   }
-  return parsed.map((entry) => String(entry));
+  if (!Array.isArray(parsed)) {
+    throw new Error('environments-json must be a JSON array');
+  }
+
+  const environments: string[] = [];
+  const definitions: Record<string, EnvironmentValues> = Object.create(null);
+  const seen = new Map<string, boolean>();
+
+  parsed.forEach((entry, environmentIndex) => {
+    const label = `environments-json[${environmentIndex}]`;
+    let slug: string;
+    let rich = false;
+
+    if (typeof entry === 'string') {
+      slug = entry;
+    } else {
+      if (!isPlainObject(entry)) {
+        throw new Error(`${label} must be a slug string or an environment definition`);
+      }
+      const unknownFields = Object.keys(entry).filter((key) => key !== 'slug' && key !== 'values');
+      if (unknownFields.length > 0) {
+        throw new Error(`${label} contains unsupported field "${unknownFields[0]}"`);
+      }
+      if (typeof entry.slug !== 'string' || !Array.isArray(entry.values)) {
+        throw new Error(`${label} must contain a string slug and a values array`);
+      }
+
+      slug = entry.slug;
+      rich = true;
+      const keys = new Set<string>();
+      definitions[slug] = entry.values.map((value, valueIndex) => {
+        const valueLabel = `${label}.values[${valueIndex}]`;
+        if (!isPlainObject(value)) {
+          throw new Error(`${valueLabel} must be an object`);
+        }
+        const unknownValueFields = Object.keys(value).filter(
+          (key) => !['key', 'value', 'type', 'enabled'].includes(key)
+        );
+        if (unknownValueFields.length > 0) {
+          throw new Error(`${valueLabel} contains unsupported field "${unknownValueFields[0]}"`);
+        }
+        if (typeof value.key !== 'string' || !value.key.trim() || value.key !== value.key.trim()) {
+          throw new Error(`${valueLabel}.key must be a non-empty string without surrounding whitespace`);
+        }
+        if (value.key === 'x-pm-onboarding') {
+          throw new Error(`${valueLabel}.key is reserved by repo-sync`);
+        }
+        if (keys.has(value.key)) {
+          throw new Error(`${label} contains duplicate variable key "${value.key}"`);
+        }
+        keys.add(value.key);
+        if (value.value !== undefined && typeof value.value !== 'string') {
+          throw new Error(`${valueLabel}.value must be a string when provided`);
+        }
+        if (value.type !== undefined && value.type !== 'default' && value.type !== 'secret') {
+          throw new Error(`${valueLabel}.type must be "default" or "secret"`);
+        }
+        if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+          throw new Error(`${valueLabel}.enabled must be a boolean when provided`);
+        }
+        const type = value.type ?? 'default';
+        const normalizedValue = value.value ?? '';
+        if (type === 'secret' && normalizedValue) {
+          throw new Error(`${valueLabel} cannot contain a populated secret value; inject it at runtime`);
+        }
+        return { key: value.key, value: normalizedValue, type, enabled: value.enabled ?? true };
+      });
+    }
+
+    if (rich && !/^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$/.test(slug)) {
+      throw new Error(`${label} rich slug must use only letters, numbers, dots, hyphens, or underscores`);
+    }
+    if (rich && Object.prototype.hasOwnProperty.call(Object.prototype, slug)) {
+      throw new Error(`${label} rich slug conflicts with a reserved object property`);
+    }
+    if (rich && /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(slug)) {
+      throw new Error(`${label} rich slug conflicts with a Windows device name`);
+    }
+    if (!rich && !slug.trim()) {
+      throw new Error(`${label} slug must be a non-empty string`);
+    }
+    const priorWasRich = seen.get(slug);
+    if (priorWasRich !== undefined && (rich || priorWasRich)) {
+      throw new Error(`environments-json contains duplicate slug "${slug}"`);
+    }
+    if (priorWasRich === undefined) seen.set(slug, rich);
+    environments.push(slug);
+  });
+
+  return { environments, definitions };
+}
+
+function normalizeProgrammaticEnvironmentDefinitions(inputs: ResolvedInputs): ResolvedInputs {
+  const definitions = inputs.environmentDefinitions;
+  if (!definitions) return inputs;
+  const prototype = Object.getPrototypeOf(definitions);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new Error('environmentDefinitions must be a plain object');
+  }
+
+  const entries = inputs.environments.map((slug) =>
+    Object.prototype.hasOwnProperty.call(definitions, slug)
+      ? { slug, values: definitions[slug] }
+      : slug
+  );
+  let raw: string;
+  try {
+    raw = JSON.stringify(entries);
+  } catch {
+    throw new Error('environmentDefinitions must contain JSON-serializable values');
+  }
+  const parsed = parseEnvironmentInputs(raw);
+  return { ...inputs, environments: parsed.environments, environmentDefinitions: parsed.definitions };
 }
 
 function readInput(
@@ -231,7 +611,9 @@ function normalizeRepoWriteMode(value: string): 'none' | 'commit-only' | 'commit
   if (value === 'none' || value === 'commit-only' || value === 'commit-and-push') {
     return value;
   }
-  return 'commit-and-push';
+  throw new Error(
+    `Unsupported repo-write-mode "${value}". Allowed values: none, commit-only, commit-and-push`
+  );
 }
 
 function normalizeCollectionSyncMode(value: string): 'refresh' | 'version' {
@@ -257,6 +639,40 @@ function parseCredentialPreflight(value: string | undefined): PreflightMode {
   }
   throw new Error(
     `Unsupported credential-preflight "${normalized}". Supported values: ${allowed.join(', ')}`
+  );
+}
+
+function parseMockVisibility(value: string | undefined): RequestedMockVisibility {
+  const definition = postmanRepoSyncActionContract.inputs['mock-visibility'];
+  const allowed = definition.allowedValues ?? [];
+  const normalized = String(value || '').trim() || (definition.default ?? 'private');
+  if (allowed.includes(normalized)) return normalized as RequestedMockVisibility;
+  throw new Error(
+    `Unsupported mock-visibility "${normalized}". Supported values: ${allowed.join(', ')}`
+  );
+}
+
+function parseBranchStrategy(value: string | undefined): BranchStrategy {
+  const definition = postmanRepoSyncActionContract.inputs['branch-strategy'];
+  const allowed = definition.allowedValues ?? [];
+  const normalized = String(value || '').trim() || (definition.default ?? 'legacy');
+  if (allowed.includes(normalized)) {
+    return normalized as BranchStrategy;
+  }
+  throw new Error(
+    `Unsupported branch-strategy "${normalized}". Supported values: ${allowed.join(', ')}`
+  );
+}
+
+function parseCiRunnerOs(value: string | undefined): CiRunnerOs {
+  const definition = postmanRepoSyncActionContract.inputs['ci-runner-os'];
+  const allowed = definition.allowedValues ?? [];
+  const normalized = String(value || '').trim() || (definition.default ?? 'linux');
+  if (allowed.includes(normalized)) {
+    return normalized as CiRunnerOs;
+  }
+  throw new Error(
+    `Unsupported ci-runner-os "${normalized}". Supported values: ${allowed.join(', ')}`
   );
 }
 
@@ -308,26 +724,47 @@ export function resolveInputs(env: NodeJS.ProcessEnv = process.env): ResolvedInp
     env
   );
 
-  const environments = parseJsonArray(getInput('environments-json', env) || '["prod"]');
+  const parsedEnvironments = parseEnvironmentInputs(getInput('environments-json', env) || '["prod"]');
+  const secretsResolverProvider = parseSecretsResolverProvider(getInput('secrets-resolver', env));
   const systemEnvMap = parseJsonMap(getInput('system-env-map-json', env) || '{}');
   const environmentUids = parseJsonMap(getInput('environment-uids-json', env) || '{}');
   const envRuntimeUrls = parseJsonMap(getInput('env-runtime-urls-json', env) || '{}');
   const postmanRegion = parsePostmanRegion(getInput('postman-region', env));
   const postmanStack = parsePostmanStack(getInput('postman-stack', env));
-  const endpointProfile = resolvePostmanEndpointProfile(postmanStack, postmanRegion);
+  const endpointProfile = resolvePostmanEndpointProfile(postmanStack, postmanRegion, env);
+  const workingDirectory = getInput('working-directory', env);
+  const generateCiWorkflowInput = getInput('generate-ci-workflow', env);
+  let generateCiWorkflow = parseBooleanInput(generateCiWorkflowInput, true);
+  let generateCiWorkflowDefaulted = false;
+  if (workingDirectory) {
+    if (!generateCiWorkflowInput) {
+      generateCiWorkflow = false;
+      generateCiWorkflowDefaulted = true;
+    } else if (generateCiWorkflow) {
+      throw new Error(
+        'generate-ci-workflow=true is not supported with working-directory because GitHub ignores nested workflow files. Set generate-ci-workflow=false and use the monorepo dispatcher guide.'
+      );
+    }
+  }
 
   return {
+    workingDirectory,
     projectName: getInput('project-name', env),
     workspaceId: getInput('workspace-id', env),
     baselineCollectionId: getInput('baseline-collection-id', env),
     smokeCollectionId: getInput('smoke-collection-id', env),
     contractCollectionId: getInput('contract-collection-id', env),
+    onboardingScope: parseOnboardingScope(getInput('onboarding-scope', env)),
+    prebuiltCollectionsJson: getInput('prebuilt-collections-json', env),
     specId: getInput('spec-id', env),
+    specContentChanged: parseBooleanInput(getInput('spec-content-changed', env), true),
     specPath: getInput('spec-path', env),
     collectionSyncMode: normalizeCollectionSyncMode(getInput('collection-sync-mode', env) || 'refresh'),
+    secretsResolverProvider,
     specSyncMode: normalizeSpecSyncMode(getInput('spec-sync-mode', env) || 'update'),
     releaseLabel: normalizeReleaseLabel(getInput('release-label', env)) || undefined,
-    environments: environments.length > 0 ? environments : ['prod'],
+    environments: parsedEnvironments.environments.length > 0 ? parsedEnvironments.environments : ['prod'],
+    environmentDefinitions: parsedEnvironments.definitions,
     repoUrl: repoContext.repoUrl || '',
     integrationBackend: getInput('integration-backend', env) || 'bifrost',
     workspaceLinkEnabled: parseBooleanInput(getInput('workspace-link-enabled', env), true),
@@ -336,7 +773,9 @@ export function resolveInputs(env: NodeJS.ProcessEnv = process.env): ResolvedInp
     environmentUids,
     envRuntimeUrls,
     artifactDir: getInput('artifact-dir', env) || 'postman',
-    repoWriteMode: normalizeRepoWriteMode(getInput('repo-write-mode', env) || 'commit-and-push'),
+    repoWriteMode: hasInput('repo-write-mode', env)
+      ? normalizeRepoWriteMode(getInput('repo-write-mode', env))
+      : 'commit-and-push',
     currentRef:
       getInput('current-ref', env) ||
       normalizeInputValue(env.GITHUB_REF) ||
@@ -351,15 +790,22 @@ export function resolveInputs(env: NodeJS.ProcessEnv = process.env): ResolvedInp
       normalizeInputValue(repoContext.ref),
     committerName: getInput('committer-name', env) || 'Postman',
     committerEmail: getInput('committer-email', env) || 'support@postman.com',
-    postmanApiKey: getInput('postman-api-key', env),
-    postmanAccessToken: getInput('postman-access-token', env),
+    postmanApiKey: getInput('postman-api-key', env) || normalizeInputValue(env.POSTMAN_API_KEY),
+    postmanAccessToken:
+      getInput('postman-access-token', env) || normalizeInputValue(env.POSTMAN_ACCESS_TOKEN),
     credentialPreflight: parseCredentialPreflight(getInput('credential-preflight', env)),
+    branchStrategy: parseBranchStrategy(getInput('branch-strategy', env)),
+    canonicalBranch: getInput('canonical-branch', env) || undefined,
+    channels: getInput('channels', env) || undefined,
+    previewTtlDays: Math.max(1, Number.parseInt(getInput('preview-ttl', env) || '30', 10) || 30),
     adoToken: getInput('ado-token', env) || normalizeInputValue(env.SYSTEM_ACCESSTOKEN),
     githubToken: getInput('github-token', env),
     ghFallbackToken: getInput('gh-fallback-token', env),
     provider: repoContext.provider,
     ciWorkflowBase64: getInput('ci-workflow-base64', env),
-    generateCiWorkflow: parseBooleanInput(getInput('generate-ci-workflow', env), true),
+    generateCiWorkflow,
+    generateCiWorkflowDefaulted,
+    ciRunnerOs: parseCiRunnerOs(getInput('ci-runner-os', env)),
     monitorType: getInput('monitor-type', env) || 'cloud',
     ciWorkflowPath:
       getInput('ci-workflow-path', env) ||
@@ -367,6 +813,8 @@ export function resolveInputs(env: NodeJS.ProcessEnv = process.env): ResolvedInp
     orgMode: parseBooleanInput(getInput('org-mode', env), false),
     monitorId: getInput('monitor-id', env),
     mockUrl: getInput('mock-url', env),
+    mockVisibility: parseMockVisibility(getInput('mock-visibility', env)),
+    mockEnvironmentEnabled: parseBooleanInput(getInput('mock-environment-enabled', env), false),
     monitorCron: getInput('monitor-cron', env),
     sslClientCert: getInput('ssl-client-cert', env),
     sslClientKey: getInput('ssl-client-key', env),
@@ -381,20 +829,123 @@ export function resolveInputs(env: NodeJS.ProcessEnv = process.env): ResolvedInp
     postmanStack,
     postmanApiBase: endpointProfile.apiBaseUrl,
     postmanBifrostBase: endpointProfile.bifrostBaseUrl,
+    postmanFallbackBase: endpointProfile.fallbackBaseUrl,
+    postmanWorkerBase: endpointProfile.workerBaseUrl,
     postmanCliInstallUrl: endpointProfile.cliInstallUrl,
+    postmanCliWindowsInstallUrl: endpointProfile.cliWindowsInstallUrl,
     postmanIapubBase: endpointProfile.iapubBaseUrl
   };
 }
 
-function buildEnvironmentValues(envName: string, baseUrl: string): EnvironmentValues {
+/**
+ * Machine-identity marker for preview/channel asset sets (plan §6.2 dual-channel;
+ * fields feed the §6.5 retention machine). Stored as an environment value with
+ * key `x-pm-onboarding` — the discovery channel the GC sweep reads. Sliding
+ * TTL: lastSyncedAt/expiresAt refresh on every successful upsert.
+ */
+export function buildBranchAssetMarker(
+  decision: BranchDecision,
+  inputs: Pick<ResolvedInputs, 'repoUrl' | 'repository' | 'previewTtlDays'>,
+  now: Date = new Date()
+): AssetMarker | undefined {
+  if (decision.tier !== 'preview' && decision.tier !== 'channel') {
+    return undefined;
+  }
+  const rawBranch = decision.identity.headBranch;
+  const repo = inputs.repoUrl || inputs.repository;
+  if (!rawBranch || !repo) {
+    return undefined;
+  }
+  const ttlMs = inputs.previewTtlDays * 24 * 60 * 60 * 1000;
+  return {
+    repo,
+    rawBranch,
+    sanitizedBranch: buildBranchSlug(rawBranch).suffix,
+    role: decision.tier,
+    ...(decision.tier === 'channel' && decision.channel ? { channelCode: decision.channel.code } : {}),
+    headSha: decision.identity.headSha,
+    createdAt: now.toISOString(),
+    lastSyncedAt: now.toISOString(),
+    ...(decision.tier === 'preview' ? { expiresAt: new Date(now.getTime() + ttlMs).toISOString() } : {})
+  };
+}
+
+/** Reject canonical collection IDs on standalone preview/channel runs. */
+export function assertBranchAssetIds(
+  inputs: Pick<ResolvedInputs, 'baselineCollectionId' | 'smokeCollectionId' | 'contractCollectionId'>,
+  decision: BranchDecision,
+  branchOwnedIds = process.env.POSTMAN_BRANCH_ASSET_IDS === 'owned'
+): void {
+  if (decision.tier === 'legacy' || decision.tier === 'canonical' || branchOwnedIds) return;
+  const provided = [
+    ['baseline-collection-id', inputs.baselineCollectionId],
+    ['smoke-collection-id', inputs.smokeCollectionId],
+    ['contract-collection-id', inputs.contractCollectionId]
+  ].filter(([, value]) => Boolean(value));
+  if (provided.length > 0) {
+    throw new Error(
+      `CONTRACT_BRANCH_CANONICAL_WRITE: a ${decision.tier} repo-sync run cannot accept explicit collection IDs (${provided.map(([name]) => name).join(', ')}). ` +
+      'Run bootstrap in the same branch-aware pipeline so it can produce branch-owned IDs.'
+    );
+  }
+}
+
+/**
+ * Credential-slot keys every supported provider can seed. Used to decide which
+ * pre-existing environment values are worth carrying across a refresh; anything
+ * else (baseUrl, CI, markers) is rebuilt from scratch each run.
+ */
+const CREDENTIAL_SLOT_PREFIXES = ['AWS_', 'AZURE_', 'GCP_'] as const;
+
+function isCredentialSlotKey(key: unknown): boolean {
+  return typeof key === 'string' && CREDENTIAL_SLOT_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function buildEnvironmentValues(
+  envName: string,
+  baseUrl: string,
+  options: {
+    privateMockAuth?: boolean;
+    secretsResolverProvider?: SecretsResolverProvider;
+    /**
+     * Credential slots the environment already carried. A collection onboarded
+     * before provider scoping can still reference {{AWS_REGION}} and friends,
+     * and updateEnvironment REPLACES the whole value array — so dropping them
+     * here breaks that collection at runtime. Refresh passes the prior values;
+     * fresh creates omit this and stay clean.
+     */
+    preservedCredentialValues?: EnvironmentValues;
+  } = {}
+): EnvironmentValues {
+  const seeded = secretsResolverEnvironmentKeys(options.secretsResolverProvider ?? 'none').map((entry) => ({
+    key: entry.key,
+    value:
+      entry.key.endsWith('_SECRET_NAME') && !entry.secret
+        ? `api-credentials-${envName}`
+        : (entry.defaultValue ?? ''),
+    type: (entry.secret ? 'secret' : 'default') as 'secret' | 'default'
+  }));
+  // The selected provider always wins; preserved slots only fill gaps it left.
+  const seededKeys = new Set(seeded.map((entry) => entry.key));
+  const preserved = (options.preservedCredentialValues ?? []).filter(
+    (entry) => isCredentialSlotKey(entry.key) && !seededKeys.has(entry.key)
+  );
+
   return [
     { key: 'baseUrl', value: baseUrl, type: 'default' },
+    // A private mock refuses anonymous calls, so the manual-validation environment
+    // carries a named, empty, secret-typed slot for the caller's own key. Repo-sync
+    // never writes a value here; the developer pastes one in the Postman app.
+    ...(options.privateMockAuth
+      ? [{ key: PRIVATE_MOCK_AUTH_VARIABLE, value: '', type: 'secret' as const }]
+      : []),
     { key: 'CI', value: 'false', type: 'default' },
     { key: 'RESPONSE_TIME_THRESHOLD', value: '2000', type: 'default' },
-    { key: 'AWS_ACCESS_KEY_ID', value: '', type: 'secret' },
-    { key: 'AWS_SECRET_ACCESS_KEY', value: '', type: 'secret' },
-    { key: 'AWS_REGION', value: 'eu-west-2', type: 'default' },
-    { key: 'AWS_SECRET_NAME', value: `api-credentials-${envName}`, type: 'default' }
+    // Provider-scoped credential slots. `none` (the default) seeds nothing, so a
+    // consumer that does not use a cloud secret store gets a clean environment
+    // instead of four dead AWS variables.
+    ...seeded,
+    ...preserved
   ];
 }
 
@@ -403,15 +954,35 @@ type CloudResourceMap = Record<string, string>;
 const LEGACY_BASELINE_COLLECTION_PREFIX = '[Baseline]';
 
 type PostmanResourcesState = {
+  /** State schema version. Absent = v1 (legacy). v2 is canonical-only. */
+  version?: number;
   workspace?: {
     id?: string;
   };
+  localResources?: Record<string, string[]>;
   cloudResources?: {
     collections?: CloudResourceMap;
     environments?: CloudResourceMap;
     specs?: CloudResourceMap;
   };
-};
+  canonical?: {
+    collections?: CloudResourceMap;
+    environments?: CloudResourceMap;
+    specs?: CloudResourceMap;
+  };
+} & Record<string, unknown>;
+
+const RESOURCES_STATE_VERSION = 2;
+const SUPPORTED_STATE_VERSIONS = new Set([1, RESOURCES_STATE_VERSION]);
+
+/** Contract violation raised when tracked state exists but cannot be trusted. */
+export class StateUnreadableError extends Error {
+  readonly code = 'CONTRACT_STATE_UNREADABLE';
+  constructor(message: string) {
+    super(`CONTRACT_STATE_UNREADABLE: ${message}`);
+    this.name = 'StateUnreadableError';
+  }
+}
 
 type SpecReference = {
   repoRelativePath: string;
@@ -419,11 +990,43 @@ type SpecReference = {
 };
 
 function readResourcesState(): PostmanResourcesState | null {
+  let raw: string;
   try {
-    return loadYaml(readFileSync('.postman/resources.yaml', 'utf8')) as PostmanResourcesState;
+    raw = readFileSync('.postman/resources.yaml', 'utf8');
   } catch {
+    // Missing state is a first run: fall through to discover/create.
     return null;
   }
+  // Malformed is NOT missing: an unreadable tracked-state file must fail loud
+  // instead of silently reopening the duplicate-creation path.
+  let parsed: unknown;
+  try {
+    parsed = loadYaml(raw);
+  } catch (error) {
+    throw new StateUnreadableError(
+      `.postman/resources.yaml exists but is not parseable YAML (${error instanceof Error ? error.message : String(error)}). Fix or delete the file; refusing to treat tracked state as absent.`
+    );
+  }
+  if (parsed === null || parsed === undefined) {
+    return null;
+  }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new StateUnreadableError(
+      '.postman/resources.yaml exists but does not contain a YAML mapping. Fix or delete the file; refusing to treat tracked state as absent.'
+    );
+  }
+  const state = parsed as PostmanResourcesState;
+  if (state.version !== undefined && !SUPPORTED_STATE_VERSIONS.has(Number(state.version))) {
+    throw new StateUnreadableError(
+      `.postman/resources.yaml declares unsupported state version ${String(state.version)} (supported: 1, ${RESOURCES_STATE_VERSION}). Upgrade the action or fix the file.`
+    );
+  }
+  // State v2 is canonical-only on disk. Existing materialization code reads
+  // cloudResources, so present a transient alias and strip it in the writer.
+  if (state.canonical && !state.cloudResources) {
+    state.cloudResources = { ...state.canonical };
+  }
+  return state;
 }
 
 function findCloudResourceId(
@@ -471,14 +1074,72 @@ function normalizeToPosix(filePath: string): string {
   return filePath.split(path.sep).join('/').replace(/\\/g, '/');
 }
 
-function isOpenApiSpecFile(filePath: string): boolean {
-  if (!(filePath.endsWith('.json') || filePath.endsWith('.yaml') || filePath.endsWith('.yml'))) {
-    return false;
-  }
+/** Platform/to-posix path compare form: strip leading `./`, collapse separators, drop trailing `/`. */
+function canonicalizeRelativePath(value: string): string {
+  return normalizeToPosix(String(value ?? '').trim())
+    .replace(/^\.\/+/, '')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/+$/g, '');
+}
 
+// Candidate file, depth, and byte budgets align with
+// postman-azure-spec-discovery-action/src/lib/repo/scan.ts (DEFAULT_MAX_FILES,
+// DEFAULT_MAX_DEPTH, DEFAULT_MAX_FILE_BYTES). Traversal-entry cap is an
+// additional liveness bound for very large trees, not the sibling file cap.
+const LOCAL_SPEC_DISCOVERY_MAX_DEPTH = 6;
+const LOCAL_SPEC_DISCOVERY_MAX_TRAVERSAL_ENTRIES = 10_000;
+const LOCAL_SPEC_DISCOVERY_MAX_CANDIDATE_FILES = 200;
+const LOCAL_SPEC_DISCOVERY_MAX_CANDIDATE_FILE_BYTES = 512 * 1024;
+
+const LOCAL_SPEC_DISCOVERY_IGNORED_DIRS = new Set([
+  '.git',
+  '.nyc_output',
+  '.omc',
+  '.omx',
+  '.llm-plans',
+  '.pulumi',
+  '.terraform',
+  '.venv',
+  '__pycache__',
+  'bin',
+  'build',
+  'coverage',
+  'discovered-specs',
+  'node_modules',
+  'dist',
+  'obj',
+  'out',
+  'target',
+  'vendor',
+  'venv'
+]);
+
+export class LocalSpecDiscoveryLimitError extends Error {
+  readonly code = 'CONTRACT_LOCAL_SPEC_DISCOVERY_LIMIT';
+  constructor(message: string) {
+    super(`CONTRACT_LOCAL_SPEC_DISCOVERY_LIMIT: ${message}`);
+    this.name = 'LocalSpecDiscoveryLimitError';
+  }
+}
+
+function failLocalSpecDiscoveryLimit(detail: string): never {
+  throw new LocalSpecDiscoveryLimitError(
+    `${detail} Set spec-path to the OpenAPI file explicitly and keep generated trees (for example dist/, node_modules/) out of the repository layout.`
+  );
+}
+
+function isSpecCandidateExtension(filePath: string): boolean {
+  return (
+    filePath.endsWith('.json') ||
+    filePath.endsWith('.yaml') ||
+    filePath.endsWith('.yml')
+  );
+}
+
+function readOpenApiSpecFile(fullPath: string): boolean {
   try {
-    const raw = readFileSync(filePath, 'utf8');
-    const parsed = filePath.endsWith('.json')
+    const raw = readFileSync(fullPath, 'utf8');
+    const parsed = fullPath.endsWith('.json')
       ? JSON.parse(raw)
       : loadYaml(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -503,29 +1164,97 @@ function isOpenApiSpecFile(filePath: string): boolean {
   return false;
 }
 
-function scanLocalSpecReferences(baseDir = '.'): SpecReference[] {
-  const ignoredDirs = new Set([
-    '.git',
-    '.omc',
-    '.omx',
-    '.llm-plans',
-    'node_modules',
-    'dist'
-  ]);
+type LocalSpecDiscoveryOptions = {
+  ignoredPrefixes?: string[];
+};
+
+function shouldIgnoreSpecDiscoveryEntry(
+  entryName: string,
+  currentDir: string,
+  baseDir: string,
+  ignoredPrefixes: string[]
+): boolean {
+  if (LOCAL_SPEC_DISCOVERY_IGNORED_DIRS.has(entryName)) {
+    return true;
+  }
+  const relative = normalizeToPosix(path.relative(baseDir, path.join(currentDir, entryName)));
+  return ignoredPrefixes.some(
+    (prefix) => relative === prefix || relative.startsWith(`${prefix}/`)
+  );
+}
+
+function scanLocalSpecReferences(
+  baseDir = '.',
+  options: LocalSpecDiscoveryOptions = {}
+): SpecReference[] {
+  const ignoredPrefixes = (options.ignoredPrefixes ?? [])
+    .map((value) => canonicalizeRelativePath(value))
+    .filter(Boolean);
   const found = new Set<string>();
   const refs: SpecReference[] = [];
+  let traversalEntries = 0;
+  let candidateFiles = 0;
+  const pendingDirs: Array<{ dir: string; depth: number }> = [{ dir: baseDir, depth: 0 }];
 
-  const visit = (currentDir: string): void => {
-    for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
-      if (ignoredDirs.has(entry.name)) {
+  while (pendingDirs.length > 0) {
+    const { dir: currentDir, depth: currentDepth } = pendingDirs.shift()!;
+    let entries;
+    try {
+      entries = readdirSync(currentDir, { withFileTypes: true }).sort((left, right) =>
+        left.name.localeCompare(right.name)
+      );
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      traversalEntries += 1;
+      if (traversalEntries > LOCAL_SPEC_DISCOVERY_MAX_TRAVERSAL_ENTRIES) {
+        failLocalSpecDiscoveryLimit(
+          `local spec discovery exceeded the ${LOCAL_SPEC_DISCOVERY_MAX_TRAVERSAL_ENTRIES} traversal-entry liveness budget.`
+        );
+      }
+
+      if (shouldIgnoreSpecDiscoveryEntry(entry.name, currentDir, baseDir, ignoredPrefixes)) {
         continue;
       }
+
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        visit(fullPath);
+        const nextDepth = currentDepth + 1;
+        if (nextDepth > LOCAL_SPEC_DISCOVERY_MAX_DEPTH) {
+          failLocalSpecDiscoveryLimit(
+            `local spec discovery exceeded the ${LOCAL_SPEC_DISCOVERY_MAX_DEPTH} directory-depth budget.`
+          );
+        }
+        pendingDirs.push({ dir: fullPath, depth: nextDepth });
         continue;
       }
-      if (!entry.isFile() || !isOpenApiSpecFile(fullPath)) {
+      if (!entry.isFile() || !isSpecCandidateExtension(fullPath)) {
+        continue;
+      }
+
+      candidateFiles += 1;
+      if (candidateFiles > LOCAL_SPEC_DISCOVERY_MAX_CANDIDATE_FILES) {
+        failLocalSpecDiscoveryLimit(
+          `local spec discovery exceeded the ${LOCAL_SPEC_DISCOVERY_MAX_CANDIDATE_FILES} candidate-file budget.`
+        );
+      }
+
+      let sizeBytes: number;
+      try {
+        sizeBytes = statSync(fullPath).size;
+      } catch {
+        continue;
+      }
+      if (sizeBytes > LOCAL_SPEC_DISCOVERY_MAX_CANDIDATE_FILE_BYTES) {
+        const repoRelativePath = normalizeToPosix(path.relative(baseDir, fullPath));
+        failLocalSpecDiscoveryLimit(
+          `local spec discovery candidate ${repoRelativePath} exceeds ${LOCAL_SPEC_DISCOVERY_MAX_CANDIDATE_FILE_BYTES} bytes.`
+        );
+      }
+
+      if (!readOpenApiSpecFile(fullPath)) {
         continue;
       }
 
@@ -539,25 +1268,47 @@ function scanLocalSpecReferences(baseDir = '.'): SpecReference[] {
         configRelativePath: normalizeToPosix(path.join('..', repoRelativePath))
       });
     }
-  };
+  }
 
-  visit(baseDir);
   return refs.sort((left, right) => left.repoRelativePath.localeCompare(right.repoRelativePath));
+}
+
+function tryResolveExplicitSpecReference(explicitSpecPath: string): SpecReference | undefined {
+  const normalizedExplicitPath = normalizeToPosix(explicitSpecPath.trim());
+  if (!normalizedExplicitPath) {
+    return undefined;
+  }
+  const explicitFullPath = path.resolve(normalizedExplicitPath);
+  if (existsSync(explicitFullPath) && statSync(explicitFullPath).isFile()) {
+    return {
+      repoRelativePath: normalizedExplicitPath,
+      configRelativePath: normalizeToPosix(path.join('..', normalizedExplicitPath))
+    };
+  }
+  return undefined;
+}
+
+function resolveLocalSpecReferences(
+  explicitSpecPath: string,
+  baseDir = '.',
+  options: LocalSpecDiscoveryOptions = {}
+): { discoveredSpecs: SpecReference[]; mappedSpec: SpecReference | undefined } {
+  const explicit = tryResolveExplicitSpecReference(explicitSpecPath);
+  if (explicit) {
+    return { discoveredSpecs: [], mappedSpec: explicit };
+  }
+  const discoveredSpecs = scanLocalSpecReferences(baseDir, options);
+  const mappedSpec = resolveMappedSpecReference(explicitSpecPath, discoveredSpecs);
+  return { discoveredSpecs, mappedSpec };
 }
 
 function resolveMappedSpecReference(
   explicitSpecPath: string,
   discoveredSpecs: SpecReference[]
 ): SpecReference | undefined {
-  const normalizedExplicitPath = normalizeToPosix(explicitSpecPath.trim());
-  if (normalizedExplicitPath) {
-    const explicitFullPath = path.resolve(normalizedExplicitPath);
-    if (existsSync(explicitFullPath) && statSync(explicitFullPath).isFile()) {
-      return {
-        repoRelativePath: normalizedExplicitPath,
-        configRelativePath: normalizeToPosix(path.join('..', normalizedExplicitPath))
-      };
-    }
+  const explicit = tryResolveExplicitSpecReference(explicitSpecPath);
+  if (explicit) {
+    return explicit;
   }
 
   if (discoveredSpecs.length === 1) {
@@ -580,9 +1331,17 @@ function createOutputs(inputs: ResolvedInputs): RepoSyncOutputs {
     'environment-sync-status': 'skipped',
     'environment-uids-json': JSON.stringify(inputs.environmentUids),
     'mock-url': '',
+    'mock-visibility': '',
+    'mock-auth-required': 'false',
+    'mock-environment-uid': '',
+    'mock-environment-status': 'skipped',
     'monitor-id': '',
     'repo-sync-summary-json': '{}',
-    'commit-sha': ''
+    'commit-sha': '',
+    'sync-status': '',
+    'branch-decision': '',
+    'spec-version-tag': '',
+    'spec-version-url': ''
   };
 }
 
@@ -600,11 +1359,14 @@ export function readActionInputs(actionCore: Pick<CoreLike, 'getInput' | 'setSec
 
   const inputs = resolveInputs({
     ...process.env,
+    INPUT_WORKING_DIRECTORY: readInput(actionCore, 'working-directory'),
     INPUT_PROJECT_NAME: projectName,
     INPUT_WORKSPACE_ID: readInput(actionCore, 'workspace-id'),
     INPUT_BASELINE_COLLECTION_ID: readInput(actionCore, 'baseline-collection-id'),
     INPUT_SMOKE_COLLECTION_ID: readInput(actionCore, 'smoke-collection-id'),
     INPUT_CONTRACT_COLLECTION_ID: readInput(actionCore, 'contract-collection-id'),
+    INPUT_ONBOARDING_SCOPE: readInput(actionCore, 'onboarding-scope'),
+    INPUT_PREBUILT_COLLECTIONS_JSON: readInput(actionCore, 'prebuilt-collections-json'),
     INPUT_SPEC_ID: readInput(actionCore, 'spec-id'),
     INPUT_SPEC_PATH: readInput(actionCore, 'spec-path'),
     INPUT_COLLECTION_SYNC_MODE: readInput(actionCore, 'collection-sync-mode') || 'refresh',
@@ -629,16 +1391,23 @@ export function readActionInputs(actionCore: Pick<CoreLike, 'getInput' | 'setSec
     INPUT_POSTMAN_API_KEY: postmanApiKey,
     INPUT_POSTMAN_ACCESS_TOKEN: postmanAccessToken,
     INPUT_CREDENTIAL_PREFLIGHT: readInput(actionCore, 'credential-preflight') || 'warn',
+    INPUT_BRANCH_STRATEGY: readInput(actionCore, 'branch-strategy'),
+    INPUT_CANONICAL_BRANCH: readInput(actionCore, 'canonical-branch'),
+    INPUT_CHANNELS: readInput(actionCore, 'channels'),
+    INPUT_PREVIEW_TTL: readInput(actionCore, 'preview-ttl'),
     INPUT_ADO_TOKEN: adoToken,
     INPUT_GITHUB_TOKEN: githubToken,
     INPUT_GH_FALLBACK_TOKEN: ghFallbackToken,
     INPUT_CI_WORKFLOW_BASE64: readInput(actionCore, 'ci-workflow-base64'),
     INPUT_GENERATE_CI_WORKFLOW: readInput(actionCore, 'generate-ci-workflow'),
+    INPUT_CI_RUNNER_OS: readInput(actionCore, 'ci-runner-os'),
     INPUT_MONITOR_TYPE: readInput(actionCore, 'monitor-type') || 'cloud',
     INPUT_CI_WORKFLOW_PATH: readInput(actionCore, 'ci-workflow-path'),
     INPUT_ORG_MODE: readInput(actionCore, 'org-mode'),
     INPUT_MONITOR_ID: readInput(actionCore, 'monitor-id'),
     INPUT_MOCK_URL: readInput(actionCore, 'mock-url'),
+    INPUT_MOCK_VISIBILITY: readInput(actionCore, 'mock-visibility'),
+    INPUT_MOCK_ENVIRONMENT_ENABLED: readInput(actionCore, 'mock-environment-enabled'),
     INPUT_MONITOR_CRON: readInput(actionCore, 'monitor-cron'),
     INPUT_SSL_CLIENT_CERT: sslClientCert,
     INPUT_SSL_CLIENT_KEY: sslClientKey,
@@ -662,7 +1431,7 @@ export function readActionInputs(actionCore: Pick<CoreLike, 'getInput' | 'setSec
   if (inputs.sslClientPassphrase) actionCore.setSecret(inputs.sslClientPassphrase);
   if (inputs.sslExtraCaCerts) actionCore.setSecret(inputs.sslExtraCaCerts);
 
-  if (inputs.sslClientCert) {
+  if (inputs.onboardingScope === 'full' && inputs.sslClientCert) {
     if (!inputs.sslClientKey) {
       throw new Error('ssl-client-key is required when ssl-client-cert is provided');
     }
@@ -676,36 +1445,110 @@ export function readActionInputs(actionCore: Pick<CoreLike, 'getInput' | 'setSec
   return inputs;
 }
 
-function buildGhCliEnv(env: NodeJS.ProcessEnv, token: string): Record<string, string> {
-  const allowList = [
-    'PATH',
-    'HOME',
-    'USERPROFILE',
-    'XDG_CONFIG_HOME',
-    'GH_CONFIG_DIR',
-    'TMPDIR',
-    'TMP',
-    'TEMP',
-    'RUNNER_TEMP',
-    'SYSTEMROOT'
-  ];
-  const filtered: Record<string, string> = { GH_TOKEN: token };
-  for (const key of allowList) {
-    const value = env[key];
-    if (value) {
-      filtered[key] = value;
-    }
-  }
-  return filtered;
+const GITHUB_API_VERSION = '2022-11-28';
+const GITHUB_REPOSITORY = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/;
+const GITHUB_SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+type Fetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+function githubApiBaseUrl(env: NodeJS.ProcessEnv): string {
+  return (normalizeInputValue(env.GITHUB_API_URL) || 'https://api.github.com').replace(/\/+$/, '');
 }
 
-async function persistSslSecrets(
+function githubHeaders(token: string, contentType = false): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    ...(contentType ? { 'Content-Type': 'application/json' } : {}),
+    'X-GitHub-Api-Version': GITHUB_API_VERSION
+  };
+}
+
+async function githubResponseBody(response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch (error) {
+    throw new Error(`GitHub API response body was unreadable: ${causeText(error)}`, { cause: error });
+  }
+}
+
+function throwGitHubResponseError(response: Response, body: string): never {
+  throw new Error(`GitHub API request failed (HTTP ${response.status})${body ? `: ${body}` : ''}`);
+}
+
+export async function writeGitHubRepositorySecrets(
+  repository: string,
+  token: string,
+  secrets: ReadonlyArray<readonly [name: string, value: string]>,
+  env: NodeJS.ProcessEnv = process.env,
+  fetcher: Fetcher = fetch
+): Promise<void> {
+  if (!GITHUB_REPOSITORY.test(repository)) {
+    throw new Error('repository must be exactly owner/repository for GitHub secret persistence');
+  }
+  for (const [name] of secrets) {
+    if (!GITHUB_SECRET_NAME.test(name) || /^GITHUB_/i.test(name)) {
+      throw new Error(`invalid GitHub Actions secret name ${name}`);
+    }
+  }
+
+  const separator = repository.indexOf('/');
+  const owner = repository.slice(0, separator);
+  const repositoryName = repository.slice(separator + 1);
+  const baseUrl = githubApiBaseUrl(env);
+  const publicKeyResponse = await fetcher(
+    `${baseUrl}/repos/${owner}/${repositoryName}/actions/secrets/public-key`,
+    { method: 'GET', headers: githubHeaders(token) }
+  );
+  const publicKeyBody = await githubResponseBody(publicKeyResponse);
+  if (!publicKeyResponse.ok) throwGitHubResponseError(publicKeyResponse, publicKeyBody);
+
+  let publicKey: unknown;
+  try {
+    publicKey = publicKeyBody ? JSON.parse(publicKeyBody) : {};
+  } catch (error) {
+    throw new Error(`GitHub public-key response returned malformed JSON: ${causeText(error)}`, { cause: error });
+  }
+  if (
+    !publicKey ||
+    typeof publicKey !== 'object' ||
+    typeof (publicKey as { key_id?: unknown }).key_id !== 'string' ||
+    typeof (publicKey as { key?: unknown }).key !== 'string'
+  ) {
+    throw new Error('GitHub public-key response did not include key_id and key strings');
+  }
+  const keyId = (publicKey as { key_id: string }).key_id;
+  const key = (publicKey as { key: string }).key;
+
+  await sodium.ready;
+  const keyBytes = sodium.from_base64(key, sodium.base64_variants.ORIGINAL);
+  for (const [name, value] of secrets) {
+    const encrypted = sodium.crypto_box_seal(sodium.from_string(value), keyBytes);
+    const encryptedValue = sodium.to_base64(encrypted, sodium.base64_variants.ORIGINAL);
+    const response = await fetcher(
+      `${baseUrl}/repos/${owner}/${repositoryName}/actions/secrets/${name}`,
+      {
+        method: 'PUT',
+        headers: githubHeaders(token, true),
+        body: JSON.stringify({ encrypted_value: encryptedValue, key_id: keyId })
+      }
+    );
+    const body = await githubResponseBody(response);
+    if (!response.ok) throwGitHubResponseError(response, body);
+  }
+}
+
+export async function persistSslSecrets(
   inputs: ResolvedInputs,
   actionCore: Pick<CoreLike, 'info' | 'warning'>,
-  actionExec: ExecLike,
+  _actionExec: ExecLike,
   repository: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  fetcher: Fetcher = fetch
 ): Promise<void> {
+  if (inputs.onboardingScope === 'spec-only') {
+    return;
+  }
   if (!inputs.sslClientCert) {
     return;
   }
@@ -737,25 +1580,18 @@ async function persistSslSecrets(
   }
 
   try {
-    for (const [name, value] of secretsToPersist) {
-      const result = await actionExec.getExecOutput(
-        'gh',
-        ['secret', 'set', name, '--repo', repository],
-        {
-          input: Buffer.from(value),
-          env: buildGhCliEnv(env, token),
-          ignoreReturnCode: true
-        }
-      );
-
-      if (result.exitCode !== 0) {
-        throw new Error(result.stderr || `gh secret set ${name} failed`);
-      }
-    }
+    await writeGitHubRepositorySecrets(repository, token, secretsToPersist, env, fetcher);
     actionCore.info('SSL certificate inputs persisted to repository secrets');
   } catch (error) {
+    const mask = createSecretMasker([token, ...secretsToPersist.map(([, value]) => value)]);
     actionCore.warning(
-      `Unable to persist SSL certificate secrets automatically (missing secrets:write permissions?): ${error instanceof Error ? error.message : String(error)}. Set these repository secrets manually: POSTMAN_SSL_CLIENT_CERT_B64, POSTMAN_SSL_CLIENT_KEY_B64, POSTMAN_SSL_CLIENT_PASSPHRASE (optional), POSTMAN_SSL_EXTRA_CA_CERTS_B64 (optional).`
+      formatOrchestrationIssue({
+        operation: 'GitHub Actions SSL secret persistence',
+        entity: `repository ${repository}`,
+        cause: error,
+        remediation: 'grant Actions secrets write permission or set POSTMAN_SSL_CLIENT_CERT_B64 and POSTMAN_SSL_CLIENT_KEY_B64 manually',
+        mask
+      })
     );
   }
 }
@@ -763,7 +1599,8 @@ async function persistSslSecrets(
 async function upsertEnvironments(
   inputs: ResolvedInputs,
   dependencies: RepoSyncDependencies,
-  resourcesState: PostmanResourcesState | null
+  resourcesState: PostmanResourcesState | null,
+  assetMarker?: AssetMarker
 ): Promise<Record<string, string>> {
   const envUids = {
     ...getEnvironmentUidsFromResources(resourcesState),
@@ -773,26 +1610,215 @@ async function upsertEnvironments(
     return envUids;
   }
 
+  const mask = resolveRepoSyncMasker(dependencies);
+  const envRemediation = 'verify access-token/team/workspace permissions then rerun';
+
   for (const envName of inputs.environments) {
     const runtimeUrl = String(inputs.envRuntimeUrls[envName] || '').trim();
-    const values = buildEnvironmentValues(envName, runtimeUrl);
-    const existingUid = envUids[envName];
+    const displayName = `${inputs.projectName} - ${envName}`;
+    let existingUid = String(envUids[envName] || '').trim();
+
+    // Explicit input / .postman/resources.yaml UIDs win. Otherwise discover by
+    // exact workspace display name so a fresh checkout without tracked UIDs
+    // still updates instead of creating a duplicate.
+    if (!existingUid) {
+      try {
+        const discovered = await dependencies.postman.findEnvironmentByName(
+          inputs.workspaceId,
+          displayName
+        );
+        if (discovered?.uid) {
+          existingUid = discovered.uid;
+          dependencies.core.info(
+            `Discovered existing environment for ${displayName}: ${existingUid}`
+          );
+        }
+      } catch (error) {
+        throw new Error(
+          formatOrchestrationIssue({
+            operation: 'Environment discovery',
+            entity: `workspace ${inputs.workspaceId} environment "${displayName}"`,
+            cause: error,
+            remediation: envRemediation,
+            mask
+          }),
+          { cause: error }
+        );
+      }
+    }
+
     if (existingUid) {
-      await dependencies.postman.updateEnvironment(
-        existingUid,
-        `${inputs.projectName} - ${envName}`,
-        values
-      );
+      let marker = assetMarker;
+      // Read the live environment once: the marker's createdAt and any
+      // credential slots a pre-provider collection still depends on both come
+      // from here. This must run regardless of marker/tier — a legacy-tier
+      // consumer has no marker but can still reference {{AWS_REGION}}.
+      let priorValues: EnvironmentValues = [];
+      try {
+        const existing = await dependencies.postman.getEnvironment(existingUid) as { data?: { values?: Array<{ key?: string; value?: string; type?: string }> }; values?: Array<{ key?: string; value?: string; type?: string }> };
+        const values = existing?.data?.values ?? existing?.values ?? [];
+        priorValues = values
+          .filter((value): value is { key: string; value?: string; type?: string } => typeof value?.key === 'string')
+          .map((value) => ({
+            key: value.key,
+            value: typeof value.value === 'string' ? value.value : '',
+            type: value.type === 'secret' ? 'secret' : 'default'
+          }));
+        if (marker) {
+          const prior = priorValues.find((value) => value.key === 'x-pm-onboarding')?.value;
+          const priorMarker = parseAssetMarker(prior ? `x-pm-onboarding: ${prior}` : undefined);
+          // `createdAt` identifies a branch generation. Preserve it across
+          // successful refreshes; only lastSyncedAt/expiresAt slide forward.
+          if (priorMarker?.repo === marker.repo && priorMarker.rawBranch === marker.rawBranch) {
+            marker = { ...marker, createdAt: priorMarker.createdAt };
+          }
+        }
+      } catch {
+        // Marker reads are optimization/safety metadata. Continue with a
+        // fresh marker when the environment cannot be read for refresh.
+      }
+      const definedValues = inputs.environmentDefinitions?.[envName];
+      const values = definedValues
+        ? definedValues.map((value) => ({ ...value }))
+        : buildEnvironmentValues(envName, runtimeUrl, {
+            secretsResolverProvider: inputs.secretsResolverProvider,
+            preservedCredentialValues: priorValues
+          });
+      if (marker) values.push({ key: 'x-pm-onboarding', value: JSON.stringify(marker), type: 'default' });
+      try {
+        await dependencies.postman.updateEnvironment(existingUid, displayName, values);
+      } catch (error) {
+        throw new Error(
+          formatOrchestrationIssue({
+            operation: 'Environment update',
+            entity: `workspace ${inputs.workspaceId} environment "${displayName}" (uid ${existingUid})`,
+            cause: error,
+            remediation: envRemediation,
+            mask
+          }),
+          { cause: error }
+        );
+      }
+      envUids[envName] = existingUid;
+      dependencies.core.setOutput('environment-uids-json', JSON.stringify(envUids));
       continue;
     }
-    envUids[envName] = await dependencies.postman.createEnvironment(
-      inputs.workspaceId,
-      `${inputs.projectName} - ${envName}`,
-      values
-    );
+
+    const definedValues = inputs.environmentDefinitions?.[envName];
+    const values = definedValues
+      ? definedValues.map((value) => ({ ...value }))
+      : buildEnvironmentValues(envName, runtimeUrl, {
+          secretsResolverProvider: inputs.secretsResolverProvider
+        });
+    if (assetMarker) values.push({ key: 'x-pm-onboarding', value: JSON.stringify(assetMarker), type: 'default' });
+    try {
+      envUids[envName] = await dependencies.postman.createEnvironment(
+        inputs.workspaceId,
+        displayName,
+        values
+      );
+      dependencies.core.setOutput('environment-uids-json', JSON.stringify(envUids));
+    } catch (error) {
+      throw new Error(
+        formatOrchestrationIssue({
+          operation: 'Environment create',
+          entity: `workspace ${inputs.workspaceId} environment "${displayName}"`,
+          cause: error,
+          remediation: envRemediation,
+          mask
+        }),
+        { cause: error }
+      );
+    }
   }
 
   return envUids;
+}
+
+async function upsertMockEnvironment(
+  inputs: ResolvedInputs,
+  dependencies: RepoSyncDependencies,
+  assetProjectName: string,
+  mockUrl: string,
+  privateMockAuth: boolean
+): Promise<string> {
+  if (!inputs.mockEnvironmentEnabled || !inputs.workspaceId || !mockUrl) {
+    return '';
+  }
+  const displayName = `${assetProjectName} - Mock`;
+  let values = buildEnvironmentValues('mock', mockUrl, {
+    privateMockAuth,
+    secretsResolverProvider: inputs.secretsResolverProvider
+  });
+  const mask = resolveRepoSyncMasker(dependencies);
+  try {
+    const discovered = await dependencies.postman.findEnvironmentByName(
+      inputs.workspaceId,
+      displayName
+    );
+    if (discovered?.uid) {
+      try {
+        const existing = await dependencies.postman.getEnvironment(discovered.uid) as {
+          data?: { values?: Array<{ key?: string; value?: string; type?: string; enabled?: boolean }> };
+          values?: Array<{ key?: string; value?: string; type?: string; enabled?: boolean }>;
+        };
+        const currentValues = existing.data?.values ?? existing.values ?? [];
+        const preservedCredentialValues: EnvironmentValues = currentValues
+          .filter((value): value is { key: string; value?: string; type?: string; enabled?: boolean } =>
+            typeof value?.key === 'string'
+          )
+          .map((value) => ({
+            key: value.key,
+            value: value.type === 'secret' ? '' : typeof value.value === 'string' ? value.value : '',
+            type: value.type === 'secret' ? 'secret' : 'default',
+            ...(typeof value.enabled === 'boolean' ? { enabled: value.enabled } : {})
+          }));
+        values = buildEnvironmentValues('mock', mockUrl, {
+          privateMockAuth,
+          secretsResolverProvider: inputs.secretsResolverProvider,
+          preservedCredentialValues
+        });
+        const baseUrlMatches = currentValues.some(
+          (value) => value.key === 'baseUrl' && value.value === mockUrl
+        );
+        const privateMockAuthSlot = currentValues.find(
+          (value) =>
+            value.key === PRIVATE_MOCK_AUTH_VARIABLE &&
+            value.type === 'secret' &&
+            value.enabled !== false
+        );
+        const privateMockAuthSlotExistsAndEmpty =
+          typeof privateMockAuthSlot?.value === 'string' ? privateMockAuthSlot.value === '' : false;
+        if (baseUrlMatches && (!privateMockAuth || privateMockAuthSlotExistsAndEmpty)) {
+          dependencies.core.info(`Mock environment already points to ${mockUrl}: ${discovered.uid}`);
+          return discovered.uid;
+        }
+      } catch {
+        // A failed comparison does not imply absence; converge through the verified update path.
+      }
+      await dependencies.postman.updateEnvironment(discovered.uid, displayName, values);
+      dependencies.core.info(`Updated mock environment ${displayName}: ${discovered.uid}`);
+      return discovered.uid;
+    }
+    const uid = await dependencies.postman.createEnvironment(
+      inputs.workspaceId,
+      displayName,
+      values
+    );
+    dependencies.core.info(`Created mock environment ${displayName}: ${uid}`);
+    return uid;
+  } catch (error) {
+    dependencies.core.warning(
+      formatOrchestrationIssue({
+        operation: 'Mock environment upsert',
+        entity: `workspace ${inputs.workspaceId} environment "${displayName}"`,
+        cause: error,
+        remediation: 'verify environment access or disable mock-environment-enabled then rerun',
+        mask
+      })
+    );
+    return '';
+  }
 }
 
 function ensureDir(path: string): void {
@@ -850,53 +1876,143 @@ function writeJsonFile(path: string, content: unknown, normalize = false): void 
   writeFileSync(path, JSON.stringify(data, null, 2));
 }
 
+function sanitizeMockEnvironmentArtifact(content: unknown): unknown {
+  if (Array.isArray(content)) {
+    return content.map((entry) => sanitizeMockEnvironmentArtifact(entry));
+  }
+  if (!content || typeof content !== 'object') {
+    return content;
+  }
+  const record = content as Record<string, unknown>;
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === 'values' && Array.isArray(value)) {
+      sanitized[key] = value.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          return entry;
+        }
+        const variable = entry as Record<string, unknown>;
+        if (variable.type === 'secret' || variable.key === PRIVATE_MOCK_AUTH_VARIABLE) {
+          return { ...variable, value: '' };
+        }
+        return variable;
+      });
+      continue;
+    }
+    sanitized[key] = sanitizeMockEnvironmentArtifact(value);
+  }
+  return sanitized;
+}
+
+function buildMappedSpecCloudKey(
+  mappedSource: string,
+  specSyncMode: ResolvedInputs['specSyncMode'],
+  releaseLabel?: string
+): string | undefined {
+  if (specSyncMode !== 'version') {
+    return mappedSource;
+  }
+  const normalized = normalizeReleaseLabel(releaseLabel || '');
+  if (!normalized) {
+    return undefined;
+  }
+  return `${mappedSource}#release=${normalized}`;
+}
+
+/**
+ * Decide which workspace id (if any) may be written into resources.yaml.
+ * Persist when linking succeeds, linking is explicitly disabled, or the same
+ * prior durable id is already present. A new id with linking enabled that
+ * fails/skips must not be written.
+ */
+function resolveDurableWorkspaceId(options: {
+  candidateId: string;
+  priorId?: string;
+  workspaceLinkEnabled: boolean;
+  workspaceLinkStatus: Status;
+}): string | undefined {
+  const { candidateId, priorId, workspaceLinkEnabled, workspaceLinkStatus } = options;
+  const candidate = candidateId.trim();
+  const prior = priorId?.trim() || undefined;
+
+  if (!workspaceLinkEnabled) {
+    return candidate || prior;
+  }
+
+  if (workspaceLinkStatus === 'success') {
+    return candidate || undefined;
+  }
+
+  // A different prior id would make the manifest's workspace disagree with
+  // the candidate workspace that produced its resource mappings.
+  return prior === candidate ? prior : undefined;
+}
+
 function buildResourcesManifest(
-  workspaceId: string,
+  workspaceId: string | undefined,
   collectionMap: Record<string, string>,
   envMap: Record<string, string>,
   artifactDir: string,
   localSpecRefs: string[],
   mappedSpecRef?: string,
-  specId?: string
+  specId?: string,
+  existingSpecs?: CloudResourceMap,
+  priorState?: PostmanResourcesState | null,
+  preserveGeneratedAssets = false
 ): string {
-  const manifest: Record<string, unknown> = {
-    workspace: { id: workspaceId }
-  };
+  // Merge-preserving writer (state v2): round-trip every unknown field from
+  // the prior tracked state instead of rebuilding the document from scratch,
+  // so fields written by other actions (or newer versions) survive a sync.
+  const manifest: Record<string, unknown> = { ...(priorState ?? {}) };
+  delete manifest.version;
+  delete manifest.workspace;
+  delete manifest.localResources;
+  delete manifest.cloudResources;
+  delete manifest.canonical;
+  manifest.version = RESOURCES_STATE_VERSION;
+  if (workspaceId) {
+    manifest.workspace = { id: workspaceId };
+  }
 
-  const localResources: Record<string, string[]> = {};
   const cloudResources: Record<string, Record<string, string>> = {};
 
   // Collections
-  const collectionKeys = Object.keys(collectionMap);
+  const effectiveCollectionMap = preserveGeneratedAssets
+    ? { ...(priorState?.cloudResources?.collections ?? {}), ...collectionMap }
+    : collectionMap;
+  const collectionKeys = Object.keys(effectiveCollectionMap);
   if (collectionKeys.length > 0) {
-    localResources.collections = collectionKeys;
-    cloudResources.collections = collectionMap;
+    cloudResources.collections = effectiveCollectionMap;
   }
 
   // Environments
+  const priorEnvironmentMap = preserveGeneratedAssets
+    ? { ...(priorState?.cloudResources?.environments ?? {}) }
+    : {};
   const envEntries = Object.entries(envMap);
+  if (Object.keys(priorEnvironmentMap).length > 0 || envEntries.length > 0) {
+    cloudResources.environments = priorEnvironmentMap;
+  }
   if (envEntries.length > 0) {
-    localResources.environments = envEntries.map(
-      ([envName]) => `../${artifactDir}/environments/${envName}.postman_environment.json`
-    );
-    cloudResources.environments = {};
+    cloudResources.environments ??= {};
     for (const [envName, envUid] of envEntries) {
       cloudResources.environments[`../${artifactDir}/environments/${envName}.postman_environment.json`] = envUid;
     }
   }
 
-  if (localSpecRefs.length > 0) {
-    localResources.specs = localSpecRefs;
-  }
+  void localSpecRefs;
+
+  // Preserve existing cloudResources.specs and merge any newly mapped entry.
+  const specs: CloudResourceMap = { ...(existingSpecs || {}) };
   if (mappedSpecRef && specId) {
-    cloudResources.specs = { [mappedSpecRef]: specId };
+    specs[mappedSpecRef] = specId;
+  }
+  if (Object.keys(specs).length > 0) {
+    cloudResources.specs = specs;
   }
 
-  if (Object.keys(localResources).length > 0) {
-    manifest.localResources = localResources;
-  }
   if (Object.keys(cloudResources).length > 0) {
-    manifest.cloudResources = cloudResources;
+    manifest.canonical = cloudResources;
   }
 
   return dumpYaml(manifest, {
@@ -906,25 +2022,854 @@ function buildResourcesManifest(
   });
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Merge-preserving upsert for `.postman/workflows.yaml`: keep unknown top-level
+ * keys, unknown workflow kinds, unrelated syncSpecToCollection pairs, and any
+ * generation/sync options. Reconcile the current spec by exact (spec,
+ * collection) identity; never introduce IDs or reverse links.
+ */
 function buildSpecCollectionWorkflowManifest(
   specRef: string,
-  collectionRefs: string[]
+  collectionRefs: string[],
+  existingRaw?: string
 ): string {
-  return dumpYaml(
-    {
-      workflows: {
-        syncSpecToCollection: collectionRefs.map((collectionRef) => ({
-          spec: specRef,
-          collection: collectionRef
-        }))
-      }
-    },
-    {
-      lineWidth: -1,
-      noRefs: true,
-      sortKeys: false
+  const pairs = collectionRefs.map((collectionRef) => ({
+    spec: specRef,
+    collection: collectionRef
+  }));
+
+  let root: Record<string, unknown> = {};
+  if (typeof existingRaw === 'string' && existingRaw.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = loadYaml(existingRaw);
+    } catch (error) {
+      throw new Error(
+        `CONTRACT_WORKFLOWS_UNREADABLE: .postman/workflows.yaml exists but is not parseable YAML (${error instanceof Error ? error.message : String(error)}). Fix or delete the file; refusing to overwrite unrelated workflow data.`,
+        { cause: error }
+      );
     }
+    if (parsed === null || parsed === undefined) {
+      root = {};
+    } else if (!isPlainObject(parsed)) {
+      throw new Error(
+        'CONTRACT_WORKFLOWS_UNREADABLE: .postman/workflows.yaml exists but does not contain a YAML mapping. Fix or delete the file; refusing to overwrite unrelated workflow data.'
+      );
+    } else {
+      root = { ...parsed };
+    }
+  }
+
+  const workflows = isPlainObject(root.workflows) ? { ...root.workflows } : {};
+  const desiredCollections = new Set(collectionRefs);
+  const currentPairs = (Array.isArray(workflows.syncSpecToCollection)
+    ? workflows.syncSpecToCollection
+    : []
+  )
+    .map((entry) => (isPlainObject(entry) ? { ...entry } : null))
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry))
+    .filter(
+      (entry) =>
+        String(entry.spec ?? '') !== specRef ||
+        desiredCollections.has(String(entry.collection ?? ''))
+    );
+
+  for (const pair of pairs) {
+    const index = currentPairs.findIndex(
+      (entry) =>
+        String(entry.spec ?? '') === pair.spec &&
+        String(entry.collection ?? '') === pair.collection
+    );
+    if (index >= 0) {
+      const previous = currentPairs[index]!;
+      currentPairs[index] = { ...previous, spec: pair.spec, collection: pair.collection };
+    } else {
+      currentPairs.push({ spec: pair.spec, collection: pair.collection });
+    }
+  }
+
+  workflows.syncSpecToCollection = currentPairs;
+  root.workflows = workflows;
+
+  return dumpYaml(root, {
+    lineWidth: -1,
+    noRefs: true,
+    sortKeys: false
+  });
+}
+
+type PrebuiltCollectionRole = 'baseline' | 'smoke' | 'contract';
+
+type PrebuiltCollectionEntry = {
+  role: PrebuiltCollectionRole;
+  collectionPath: string;
+  cloudId: string;
+  payloadDigest?: string;
+  artifactDigest: string;
+};
+
+type PreparedPrebuiltCollectionEntry = {
+  entry: PrebuiltCollectionEntry;
+  confinedPath: string;
+  artifactDigest?: string;
+  /** Set only after every cloud root patch succeeds and controlled local edits are applied. */
+  privateMockArtifactReady?: boolean;
+};
+
+type PrebuiltTreeFileMeta = {
+  absolute: string;
+  relative: string;
+  dev: number;
+  ino: number | bigint;
+  size: number;
+};
+
+type PrivateMockArtifactFileUpdate = {
+  absolute: string;
+  relative: string;
+  original: Buffer;
+  next: Buffer;
+};
+
+type PrivateMockPrebuiltPlan = {
+  prepared: PreparedPrebuiltCollectionEntry;
+  rootScripts: Record<string, unknown>[];
+  updates: PrivateMockArtifactFileUpdate[];
+};
+
+const PREBUILT_COLLECTION_ROLES = new Set<PrebuiltCollectionRole>([
+  'baseline',
+  'smoke',
+  'contract'
+]);
+
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+/** Nonempty Postman collection id: safe characters, no arbitrary length cap. */
+const PREBUILT_CLOUD_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const PREBUILT_COLLECTION_MAX_DEPTH = 128;
+const PREBUILT_COLLECTION_MAX_TRAVERSAL_ENTRIES = LOCAL_SPEC_DISCOVERY_MAX_TRAVERSAL_ENTRIES;
+const PREBUILT_COLLECTION_MAX_FILE_BYTES = 32 * 1024 * 1024;
+const PREBUILT_COLLECTION_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+
+function failPrebuiltCollections(detail: string): never {
+  throw new Error(`CONTRACT_PREBUILT_COLLECTIONS_INVALID: ${detail}`);
+}
+
+function parsePrebuiltCollectionsJson(raw: string): PrebuiltCollectionEntry[] {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch (error) {
+    throw new Error(
+      `CONTRACT_PREBUILT_COLLECTIONS_INVALID: malformed JSON (${error instanceof Error ? error.message : String(error)})`,
+      { cause: error }
+    );
+  }
+
+  let entriesRaw: unknown[];
+  if (Array.isArray(parsed)) {
+    entriesRaw = parsed;
+  } else if (isPlainObject(parsed)) {
+    if (parsed.schemaVersion !== 1) {
+      failPrebuiltCollections('schemaVersion must be 1');
+    }
+    if (!Array.isArray(parsed.collections)) {
+      failPrebuiltCollections('collections must be an array when schemaVersion is set');
+    }
+    entriesRaw = parsed.collections;
+  } else {
+    failPrebuiltCollections('expected a JSON array or {schemaVersion:1,collections:[]}');
+  }
+
+  const seenRoles = new Set<PrebuiltCollectionRole>();
+  const entries: PrebuiltCollectionEntry[] = [];
+
+  for (const [index, value] of entriesRaw.entries()) {
+    if (!isPlainObject(value)) {
+      failPrebuiltCollections(`collections[${index}] must be an object`);
+    }
+    const roleRaw = String(value.role ?? '').trim();
+    if (!PREBUILT_COLLECTION_ROLES.has(roleRaw as PrebuiltCollectionRole)) {
+      failPrebuiltCollections(
+        `collections[${index}].role must be one of baseline|smoke|contract`
+      );
+    }
+    const role = roleRaw as PrebuiltCollectionRole;
+    if (seenRoles.has(role)) {
+      failPrebuiltCollections(`duplicate role ${role}`);
+    }
+    seenRoles.add(role);
+
+    const collectionPath = String(
+      value.collectionPath ?? value.path ?? ''
+    ).trim();
+    if (!collectionPath || hasControlCharacter(collectionPath)) {
+      failPrebuiltCollections(
+        `collections[${index}].collectionPath must be a non-empty confined relative path`
+      );
+    }
+
+    const cloudId = String(value.cloudId ?? '').trim();
+    if (!cloudId || !PREBUILT_CLOUD_ID.test(cloudId)) {
+      failPrebuiltCollections(
+        `collections[${index}].cloudId must be a non-empty Postman collection id`
+      );
+    }
+
+    let payloadDigest: string | undefined;
+    if (Object.prototype.hasOwnProperty.call(value, 'payloadDigest')) {
+      const payloadDigestRaw = value.payloadDigest;
+      if (payloadDigestRaw !== undefined && payloadDigestRaw !== null) {
+        payloadDigest = String(payloadDigestRaw).trim();
+        if (!SHA256_HEX.test(payloadDigest)) {
+          failPrebuiltCollections(
+            `collections[${index}].payloadDigest must be lowercase 64-hex`
+          );
+        }
+      }
+    }
+
+    const artifactDigest = String(value.artifactDigest ?? '').trim();
+    if (!SHA256_HEX.test(artifactDigest)) {
+      failPrebuiltCollections(
+        `collections[${index}].artifactDigest must be lowercase 64-hex`
+      );
+    }
+
+    entries.push({
+      role,
+      collectionPath,
+      cloudId,
+      ...(payloadDigest !== undefined ? { payloadDigest } : {}),
+      artifactDigest
+    });
+  }
+
+  return entries;
+}
+
+function assertPathWithinArtifactRoot(
+  targetPath: string,
+  artifactDir: string,
+  fieldName: string
+): string {
+  assertPathWithinCwd(targetPath, fieldName);
+  assertPathWithinCwd(artifactDir, 'artifact-dir');
+
+  const cwd = realpathSync(process.cwd());
+  const artifactRoot = path.resolve(cwd, artifactDir.trim());
+  const resolved = path.resolve(cwd, targetPath.trim());
+  const relativeToArtifact = path.relative(artifactRoot, resolved);
+  if (
+    !relativeToArtifact ||
+    relativeToArtifact.startsWith('..') ||
+    path.isAbsolute(relativeToArtifact)
+  ) {
+    failPrebuiltCollections(
+      `${fieldName} must stay under artifact-dir (${artifactDir}); received ${targetPath}`
+    );
+  }
+
+  let existingPath = resolved;
+  while (!existsSync(existingPath)) {
+    const parent = path.dirname(existingPath);
+    if (parent === existingPath) {
+      break;
+    }
+    existingPath = parent;
+  }
+  const realExisting = realpathSync(existingPath);
+  const realArtifactRoot = existsSync(artifactRoot) ? realpathSync(artifactRoot) : undefined;
+  const realRelative = realArtifactRoot ? path.relative(realArtifactRoot, realExisting) : '';
+  if (realArtifactRoot && (realRelative.startsWith('..') || path.isAbsolute(realRelative))) {
+    failPrebuiltCollections(
+      `${fieldName} resolves outside artifact-dir via symlink; received ${targetPath}`
+    );
+  }
+
+  return normalizeToPosix(path.relative(cwd, resolved));
+}
+
+export type PrebuiltDirectoryTraversalIdentityOptions = {
+  /** Injectable canonical path resolver; production uses realpathSync.native. */
+  resolveCanonicalPath?: (absolutePath: string) => string;
+  /** Injectable platform; production uses process.platform. */
+  platform?: NodeJS.Platform;
+};
+
+/**
+ * Directory identity for prebuilt tree cycle detection.
+ * Win32: always lowercased canonical realpath (directory inode pairs may be
+ * nonzero yet non-unique).
+ * Non-Windows nonzero inode: stable `${dev}:${ino}`.
+ * Non-Windows zero inode: canonical path via realpathSync.native.
+ */
+export function prebuiltDirectoryTraversalIdentity(
+  absolutePath: string,
+  stats: { dev: number; ino: number | bigint },
+  options: PrebuiltDirectoryTraversalIdentityOptions = {}
+): string {
+  const platform = options.platform ?? process.platform;
+  const inodeIsZero = stats.ino === 0 || stats.ino === 0n;
+  if (platform !== 'win32' && !inodeIsZero) {
+    return `${stats.dev}:${stats.ino}`;
+  }
+
+  const resolveCanonicalPath =
+    options.resolveCanonicalPath ?? ((candidate) => realpathSync.native(candidate));
+  const canonical = resolveCanonicalPath(absolutePath);
+  return platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+function listPrebuiltCollectionTreeFiles(
+  collectionPath: string,
+  artifactDir: string
+): PrebuiltTreeFileMeta[] {
+  const confined = assertPathWithinArtifactRoot(
+    collectionPath,
+    artifactDir,
+    'prebuilt collection path'
   );
+  const absRoot = path.resolve(process.cwd(), confined);
+  if (!existsSync(absRoot)) {
+    return [];
+  }
+
+  let rootStat;
+  try {
+    rootStat = lstatSync(absRoot);
+  } catch {
+    return [];
+  }
+  if (rootStat.isSymbolicLink()) {
+    failPrebuiltCollections(
+      `prebuilt collection path must not be a symlink; received ${collectionPath}`
+    );
+  }
+  if (!rootStat.isDirectory()) {
+    return [];
+  }
+
+  const files: PrebuiltTreeFileMeta[] = [];
+  const pendingDirectories: Array<{ absolute: string; depth: number }> = [{ absolute: absRoot, depth: 0 }];
+  const seenDirectories = new Set<string>();
+  let traversalEntries = 1;
+  let totalBytes = 0;
+
+  while (pendingDirectories.length > 0) {
+    const current = pendingDirectories.pop();
+    if (!current) {
+      break;
+    }
+    const { absolute: currentAbsolute, depth: currentDepth } = current;
+    const currentStat = lstatSync(currentAbsolute);
+    if (currentStat.isSymbolicLink() || !currentStat.isDirectory()) {
+      failPrebuiltCollections(
+        `prebuilt collection tree directory changed or became unsupported at ${normalizeToPosix(path.relative(absRoot, currentAbsolute)) || '.'}`
+      );
+    }
+    const currentKey = prebuiltDirectoryTraversalIdentity(currentAbsolute, currentStat);
+    if (seenDirectories.has(currentKey)) {
+      failPrebuiltCollections(
+        `prebuilt collection tree directory cycle detected at ${normalizeToPosix(path.relative(absRoot, currentAbsolute)) || '.'}`
+      );
+    }
+    seenDirectories.add(currentKey);
+
+    const entries = readdirSync(currentAbsolute, { withFileTypes: true }).sort((left, right) =>
+      left.name.localeCompare(right.name)
+    );
+    for (const entry of entries) {
+      traversalEntries += 1;
+      if (traversalEntries > PREBUILT_COLLECTION_MAX_TRAVERSAL_ENTRIES) {
+        failPrebuiltCollections(
+          `prebuilt collection tree exceeded the ${PREBUILT_COLLECTION_MAX_TRAVERSAL_ENTRIES} traversal-entry budget`
+        );
+      }
+      const abs = path.join(currentAbsolute, entry.name);
+      if (entry.isSymbolicLink()) {
+        failPrebuiltCollections(
+          `prebuilt collection tree must not contain symlinks; received ${normalizeToPosix(path.relative(absRoot, abs))}`
+        );
+      }
+      if (entry.isDirectory()) {
+        const nextDepth = currentDepth + 1;
+        if (nextDepth > PREBUILT_COLLECTION_MAX_DEPTH) {
+          failPrebuiltCollections(
+            `prebuilt collection tree exceeded the ${PREBUILT_COLLECTION_MAX_DEPTH} directory-depth budget`
+          );
+        }
+        pendingDirectories.push({ absolute: abs, depth: nextDepth });
+        continue;
+      }
+      if (!entry.isFile()) {
+        failPrebuiltCollections(
+          `prebuilt collection tree contains unsupported entry type at ${normalizeToPosix(path.relative(absRoot, abs))}`
+        );
+      }
+      const fileLstat = lstatSync(abs);
+      if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
+        failPrebuiltCollections(
+          `prebuilt collection tree file changed or became unsupported at ${normalizeToPosix(path.relative(absRoot, abs))}`
+        );
+      }
+      if (fileLstat.size > PREBUILT_COLLECTION_MAX_FILE_BYTES) {
+        failPrebuiltCollections(
+          `prebuilt collection tree file ${normalizeToPosix(path.relative(absRoot, abs))} exceeds the ${PREBUILT_COLLECTION_MAX_FILE_BYTES / (1024 * 1024)} MiB individual-file budget`
+        );
+      }
+      totalBytes += fileLstat.size;
+      if (totalBytes > PREBUILT_COLLECTION_MAX_TOTAL_BYTES) {
+        failPrebuiltCollections(
+          `prebuilt collection tree exceeded the ${PREBUILT_COLLECTION_MAX_TOTAL_BYTES / (1024 * 1024)} MiB total-byte budget`
+        );
+      }
+      files.push({
+        absolute: abs,
+        relative: normalizeToPosix(path.relative(absRoot, abs)),
+        dev: fileLstat.dev,
+        ino: fileLstat.ino,
+        size: fileLstat.size
+      });
+    }
+  }
+
+  files.sort((a, b) => a.relative.localeCompare(b.relative));
+  return files;
+}
+
+function validateCanonicalV3CollectionFile(relative: string, bytes: Buffer): void {
+  let expectedKind: 'collection' | 'request' | 'example' | 'message';
+  if (/(^|\/)\.resources\/definition\.yaml$/.test(relative)) {
+    expectedKind = 'collection';
+  } else if (relative.endsWith('.request.yaml')) {
+    expectedKind = 'request';
+  } else if (relative.endsWith('.example.yaml')) {
+    expectedKind = 'example';
+  } else if (relative.endsWith('.message.yaml')) {
+    expectedKind = 'message';
+  } else {
+    failPrebuiltCollections(`prebuilt collection tree contains unexpected file ${relative}`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = loadYaml(bytes.toString('utf8'));
+  } catch (error) {
+    failPrebuiltCollections(
+      `prebuilt collection tree contains malformed YAML at ${relative} (${error instanceof Error ? error.message : String(error)})`
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    failPrebuiltCollections(`prebuilt collection tree file ${relative} must contain a YAML mapping`);
+  }
+  const kind = typeof parsed.$kind === 'string' ? parsed.$kind.trim() : '';
+  if (!kind) {
+    failPrebuiltCollections(`prebuilt collection tree file ${relative} must contain a nonempty $kind`);
+  }
+  const agrees = expectedKind === 'collection'
+    ? kind === 'collection'
+    : kind.endsWith(`-${expectedKind}`);
+  if (!agrees) {
+    failPrebuiltCollections(
+      `prebuilt collection tree file ${relative} has $kind ${kind} inconsistent with its filename`
+    );
+  }
+}
+
+async function digestAndValidatePrebuiltCollectionTree(
+  files: PrebuiltTreeFileMeta[],
+  onFile?: (file: PrebuiltTreeFileMeta, bytes: Buffer) => void
+): Promise<string> {
+  if (!files.some((file) => file.relative === '.resources/definition.yaml')) {
+    failPrebuiltCollections('prebuilt collection tree is missing .resources/definition.yaml');
+  }
+
+  const hash = createHash('sha256');
+  for (const file of files) {
+    let bytes: Buffer;
+    try {
+      bytes = await appendArtifactDigestFileStreaming(hash, file.relative, file.absolute, {
+        dev: file.dev,
+        ino: file.ino,
+        size: file.size
+      });
+    } catch (error) {
+      if (error instanceof ArtifactDigestStreamError) {
+        failPrebuiltCollections(error.message);
+      }
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'EPERM') {
+        failPrebuiltCollections(
+          `prebuilt collection tree file became a symlink or unsupported node at ${file.relative}`
+        );
+      }
+      failPrebuiltCollections(
+        `prebuilt collection tree file changed or became unsupported at ${file.relative}`
+      );
+    }
+
+    validateCanonicalV3CollectionFile(file.relative, bytes);
+    onFile?.(file, bytes);
+  }
+
+  return hash.digest('hex');
+}
+
+async function preparePrebuiltCollections(
+  inputs: ResolvedInputs
+): Promise<Map<PrebuiltCollectionRole, PreparedPrebuiltCollectionEntry>> {
+  const prepared = new Map<PrebuiltCollectionRole, PreparedPrebuiltCollectionEntry>();
+  for (const entry of parsePrebuiltCollectionsJson(inputs.prebuiltCollectionsJson ?? '')) {
+    const confinedPath = assertPathWithinArtifactRoot(
+      entry.collectionPath,
+      inputs.artifactDir,
+      `prebuilt ${entry.role} collection path`
+    );
+    const absolute = path.resolve(process.cwd(), confinedPath);
+    if (!existsSync(absolute)) {
+      prepared.set(entry.role, { entry, confinedPath });
+      continue;
+    }
+    const files = listPrebuiltCollectionTreeFiles(confinedPath, inputs.artifactDir);
+    const artifactDigest = await digestAndValidatePrebuiltCollectionTree(files);
+    prepared.set(entry.role, {
+      entry,
+      confinedPath,
+      artifactDigest
+    });
+  }
+  return prepared;
+}
+
+/**
+ * Attempt digest-bound reuse of a bootstrap-materialized Collection v3 tree.
+ * Returns true when the entry exactly matches path, cloud ID, canonical tree,
+ * and artifactDigest. Ordinary mismatches return false (caller cloud-exports).
+ * Hostile/malformed trees fail closed via thrown CONTRACT_* errors.
+ */
+function tryReusePrebuiltCollection(options: {
+  prepared: PreparedPrebuiltCollectionEntry;
+  expectedPath: string;
+  expectedCloudId: string;
+}): boolean {
+  const { prepared, expectedPath, expectedCloudId } = options;
+  const { entry } = prepared;
+  if (!expectedCloudId || entry.cloudId !== expectedCloudId) {
+    return false;
+  }
+
+  const expectedNormalized = canonicalizeRelativePath(expectedPath);
+  const entryNormalized = canonicalizeRelativePath(entry.collectionPath);
+  if (entryNormalized !== expectedNormalized) {
+    return false;
+  }
+
+  // Path confinement / symlink escape fail closed before ordinary mismatch.
+  // Confinement (realpath-relative) remains authoritative after path form normalization.
+  const confined = canonicalizeRelativePath(prepared.confinedPath);
+  if (confined !== expectedNormalized) {
+    return false;
+  }
+
+  const expectedName = path.posix.basename(expectedNormalized);
+  if (path.posix.basename(confined) !== expectedName) {
+    return false;
+  }
+
+  return prepared.artifactDigest === entry.artifactDigest;
+}
+
+function normalizeTrustedPrivateMockRootScripts(
+  value: unknown,
+  role: PrebuiltCollectionRole
+): Record<string, unknown>[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value) || value.some((entry) => !isPlainObject(entry))) {
+    failPrebuiltCollections(
+      `prebuilt ${role} collection root scripts must be an array of mappings`
+    );
+  }
+  return value.map((entry) => ({ ...(entry as Record<string, unknown>) }));
+}
+
+function serializePrivateMockArtifactNode(node: Record<string, unknown>): Buffer {
+  return Buffer.from(dumpYaml(node, {
+    lineWidth: -1,
+    noRefs: true,
+    sortKeys: false
+  }));
+}
+
+async function planPrivateMockPrebuiltArtifact(options: {
+  role: PrebuiltCollectionRole;
+  collectionId: string;
+  expectedPath: string;
+  artifactDir: string;
+  prepared?: PreparedPrebuiltCollectionEntry;
+}): Promise<PrivateMockPrebuiltPlan | undefined> {
+  const { role, collectionId, expectedPath, artifactDir, prepared } = options;
+  if (!prepared || !tryReusePrebuiltCollection({
+    prepared,
+    expectedPath,
+    expectedCloudId: collectionId
+  })) {
+    return undefined;
+  }
+
+  const files = listPrebuiltCollectionTreeFiles(prepared.confinedPath, artifactDir);
+  const updates: PrivateMockArtifactFileUpdate[] = [];
+  let rootScripts: Record<string, unknown>[] | undefined;
+  const stripManagedBlocks = isPrivateMockLegacyExportCleanupEnabled();
+  const currentDigest = await digestAndValidatePrebuiltCollectionTree(files, (file, original) => {
+    let parsed: unknown;
+    try {
+      parsed = loadYaml(original.toString('utf8'));
+    } catch (error) {
+      failPrebuiltCollections(
+        `prebuilt ${role} collection changed to malformed YAML at ${file.relative} (${error instanceof Error ? error.message : String(error)})`
+      );
+    }
+    if (!isPlainObject(parsed)) {
+      failPrebuiltCollections(
+        `prebuilt ${role} collection file ${file.relative} must contain a YAML mapping`
+      );
+    }
+
+    let nextNode: Record<string, unknown> | undefined;
+    if (file.relative === '.resources/definition.yaml') {
+      rootScripts = normalizeTrustedPrivateMockRootScripts(parsed.scripts, role);
+      if (!rootScripts.some((script) => isManagedPrivateMockAuthRootHook(script))) {
+        nextNode = {
+          ...parsed,
+          scripts: [
+            ...rootScripts,
+            {
+              type: PRIVATE_MOCK_AUTH_ROOT_TYPE,
+              code: PRIVATE_MOCK_AUTH_ROOT_SCRIPT,
+              language: 'text/javascript'
+            }
+          ]
+        };
+      }
+    } else {
+      const cleaned = applyPrivateMockArtifactNodeCleanup(parsed, { stripManagedBlocks });
+      if (cleaned.strippedBlocks > 0) {
+        nextNode = cleaned.node;
+      }
+    }
+
+    if (nextNode) {
+      const next = serializePrivateMockArtifactNode(nextNode);
+      if (!next.equals(original)) {
+        updates.push({
+          absolute: file.absolute,
+          relative: file.relative,
+          original: Buffer.from(original),
+          next
+        });
+      }
+    }
+  });
+
+  if (currentDigest !== prepared.entry.artifactDigest) {
+    failPrebuiltCollections(
+      `prebuilt ${role} collection changed after initial validation; expected artifactDigest ${prepared.entry.artifactDigest}, observed ${currentDigest}`
+    );
+  }
+  if (!rootScripts) {
+    failPrebuiltCollections(`prebuilt ${role} collection root definition disappeared`);
+  }
+  return { prepared, rootScripts, updates };
+}
+
+function applyPrivateMockPrebuiltPlans(plans: PrivateMockPrebuiltPlan[]): void {
+  const updates = plans.flatMap((plan) => plan.updates);
+  const seen = new Set<string>();
+  for (const update of updates) {
+    if (seen.has(update.absolute)) {
+      failPrebuiltCollections(
+        `private-mock artifact plan addressed ${update.relative} more than once`
+      );
+    }
+    seen.add(update.absolute);
+    let current: Buffer;
+    try {
+      const stat = lstatSync(update.absolute);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        failPrebuiltCollections(
+          `prebuilt collection tree file changed or became unsupported at ${update.relative}`
+        );
+      }
+      current = readFileSync(update.absolute);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('CONTRACT_PREBUILT_COLLECTIONS_INVALID:')) {
+        throw error;
+      }
+      failPrebuiltCollections(
+        `prebuilt collection tree file changed or became unreadable at ${update.relative}`
+      );
+    }
+    if (!current.equals(update.original)) {
+      failPrebuiltCollections(
+        `prebuilt collection tree file changed before private-mock reconciliation at ${update.relative}`
+      );
+    }
+  }
+
+  const written: PrivateMockArtifactFileUpdate[] = [];
+  try {
+    for (const update of updates) {
+      writeFileSync(update.absolute, update.next);
+      written.push(update);
+    }
+  } catch (error) {
+    for (const update of written.reverse()) {
+      try {
+        writeFileSync(update.absolute, update.original);
+      } catch {
+        // Preserve the original write error; the next run revalidates every byte.
+      }
+    }
+    throw error;
+  }
+
+  for (const plan of plans) {
+    plan.prepared.privateMockArtifactReady = true;
+  }
+}
+
+async function preparePrivateMockCloudCollection(
+  role: PrebuiltCollectionRole,
+  collectionId: string,
+  postman: RepoSyncDependencies['postman']
+): Promise<Record<string, unknown>> {
+  const snapshot = await postman.getCollection(collectionId) as Record<string, unknown>;
+  const v3Collection = convertV2CollectionToV3Collection(snapshot);
+  const { collection } = applyPrivateMockExportCleanup(v3Collection, {
+    stripManagedBlocks: isPrivateMockLegacyExportCleanupEnabled()
+  });
+  if (!verifyPrivateMockRootHook(collection)) {
+    throw new Error(
+      `PRIVATE_MOCK_AUTH_ROOT_UNVERIFIED: Managed root hook missing from populated ${role} collection snapshot ${collectionId}`
+    );
+  }
+  return collection;
+}
+
+const ARTIFACT_ACQUISITION_WIDTH = 2;
+
+async function runBoundedInOrder<T, R>(
+  items: readonly T[],
+  width: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const failures = new Map<number, unknown>();
+  const runWorker = async (): Promise<void> => {
+    while (failures.size === 0 && nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        failures.set(index, error);
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, () => runWorker()));
+  const failedIndex = Math.min(...failures.keys());
+  if (Number.isFinite(failedIndex)) {
+    throw failures.get(failedIndex);
+  }
+  return results;
+}
+
+type CollectionArtifactAcquisition = {
+  reusePrebuilt: boolean;
+  cloudCollection?: Record<string, unknown>;
+};
+
+async function acquireCollectionArtifact(options: {
+  role: PrebuiltCollectionRole;
+  collectionId: string;
+  dirName: string;
+  collectionsDir: string;
+  prebuiltByRole: Map<PrebuiltCollectionRole, PreparedPrebuiltCollectionEntry>;
+  postman: RepoSyncDependencies['postman'];
+  core: RepoSyncDependencies['core'];
+  privateMockAuth?: boolean;
+}): Promise<CollectionArtifactAcquisition> {
+  const { role, collectionId, dirName, collectionsDir, prebuiltByRole, postman, core, privateMockAuth = false } = options;
+  const expectedPath = `${collectionsDir}/${dirName}`;
+  const entry = prebuiltByRole.get(role);
+  const exactPrebuilt = Boolean(entry && tryReusePrebuiltCollection({
+    prepared: entry,
+    expectedPath,
+    expectedCloudId: collectionId
+  }));
+  const reusePrebuilt = exactPrebuilt && (!privateMockAuth || entry?.privateMockArtifactReady === true);
+  if (reusePrebuilt) {
+    core.info(
+      privateMockAuth
+        ? `Reusing locally reconciled private-mock ${role} collection tree at ${expectedPath} (source artifactDigest match)`
+        : `Reusing prebuilt ${role} collection tree at ${expectedPath} (artifactDigest match)`
+    );
+    return { reusePrebuilt: true };
+  }
+  if (entry) {
+    core.info(privateMockAuth
+      ? `Private mock has no locally reconciled exact prebuilt ${role} collection; reading populated cloud snapshot`
+      : `Prebuilt ${role} collection entry present but did not exactly match; reading populated cloud snapshot`);
+  }
+  const cloud = privateMockAuth
+    ? await preparePrivateMockCloudCollection(role, collectionId, postman)
+    : await postman.getCollection(collectionId) as Record<string, unknown>;
+  return { reusePrebuilt: false, cloudCollection: cloud };
+}
+
+async function exportCollectionArtifact(options: {
+  role: PrebuiltCollectionRole;
+  collectionId: string;
+  dirName: string;
+  collectionsDir: string;
+  artifactDir: string;
+  acquisition: CollectionArtifactAcquisition;
+}): Promise<string | undefined> {
+  const {
+    collectionId,
+    dirName,
+    collectionsDir,
+    artifactDir,
+    acquisition
+  } = options;
+  if (!collectionId) {
+    return undefined;
+  }
+
+  const expectedPath = `${collectionsDir}/${dirName}`;
+  if (acquisition.reusePrebuilt) {
+    return `../${expectedPath}`;
+  }
+  assertPathWithinArtifactRoot(expectedPath, artifactDir, 'collection target');
+  await convertAndSplitAnyCollection(
+    acquisition.cloudCollection as Parameters<typeof convertAndSplitAnyCollection>[0],
+    expectedPath
+  );
+  return `../${expectedPath}`;
 }
 
 function hasControlCharacter(value: string): boolean {
@@ -981,14 +2926,27 @@ async function exportArtifacts(
   inputs: ResolvedInputs,
   dependencies: RepoSyncDependencies,
   envUids: Record<string, string>,
-  assetProjectName: string
+  assetProjectName: string,
+  options: {
+    isCanonicalWriter: boolean;
+    workspaceLinkStatus: Status;
+    priorWorkspaceId?: string;
+    existingSpecs?: CloudResourceMap;
+    mockEnvironmentUid?: string;
+    releaseLabel?: string;
+    priorState?: PostmanResourcesState | null;
+    preparedPrebuiltCollections: Map<PrebuiltCollectionRole, PreparedPrebuiltCollectionEntry>;
+    privateMockAuth?: boolean;
+  }
 ): Promise<void> {
   if (!inputs.workspaceId) {
     return;
   }
 
-  assertPathWithinCwd(inputs.artifactDir, 'artifact-dir');
-  if (inputs.generateCiWorkflow) {
+  if (inputs.onboardingScope === 'full') {
+    assertPathWithinCwd(inputs.artifactDir, 'artifact-dir');
+  }
+  if (inputs.onboardingScope === 'full' && inputs.generateCiWorkflow) {
     assertPathWithinCwd(inputs.ciWorkflowPath, 'ci-workflow-path');
   }
 
@@ -998,6 +2956,106 @@ async function exportArtifacts(
   const globalsDir = `${inputs.artifactDir}/globals`;
   const mocksDir = `${inputs.artifactDir}/mocks`;
   const specsDir = `${inputs.artifactDir}/specs`;
+
+  const manifestCollections: Record<string, string> = {};
+  const artifactDirPrefix = canonicalizeRelativePath(inputs.artifactDir);
+  const { discoveredSpecs, mappedSpec } =
+    inputs.onboardingScope === 'spec-only' && !inputs.specId
+      ? { discoveredSpecs: [], mappedSpec: undefined }
+      : resolveLocalSpecReferences(inputs.specPath, '.', {
+          ignoredPrefixes: artifactDirPrefix ? [artifactDirPrefix, '.postman'] : ['.postman']
+        });
+  const mappedSpecCloudKey =
+    mappedSpec && inputs.specId
+      ? buildMappedSpecCloudKey(
+          mappedSpec.configRelativePath,
+          inputs.specSyncMode,
+          options.releaseLabel
+        )
+      : undefined;
+
+  const durableWorkspaceId = resolveDurableWorkspaceId({
+    candidateId: inputs.workspaceId,
+    priorId: options.priorWorkspaceId,
+    workspaceLinkEnabled: inputs.workspaceLinkEnabled,
+    workspaceLinkStatus: options.workspaceLinkStatus
+  });
+  const priorWorkspaceId = options.priorWorkspaceId?.trim();
+  const preservePriorWorkspaceResources = Boolean(
+    durableWorkspaceId &&
+    priorWorkspaceId &&
+    durableWorkspaceId === priorWorkspaceId
+  );
+
+  if (inputs.onboardingScope === 'spec-only') {
+    if (!options.isCanonicalWriter) {
+      dependencies.core.info(
+        'onboarding-scope=spec-only; skipping .postman/resources.yaml write on non-canonical run.'
+      );
+      return;
+    }
+    ensureDir('.postman');
+    assertPathWithinCwd('.postman/resources.yaml', 'resources state target');
+    writeFileSync('.postman/resources.yaml', buildResourcesManifest(
+      durableWorkspaceId,
+      {},
+      {},
+      inputs.artifactDir,
+      discoveredSpecs.map((spec) => spec.configRelativePath),
+      mappedSpecCloudKey,
+      inputs.specId || undefined,
+      preservePriorWorkspaceResources ? options.existingSpecs : undefined,
+      options.priorState,
+      preservePriorWorkspaceResources
+    ));
+    dependencies.core.info(
+      'onboarding-scope=spec-only; updated only workspace/spec state in .postman/resources.yaml.'
+    );
+    return;
+  }
+
+  const prebuiltByRole = options.preparedPrebuiltCollections;
+  const privateMockAuth = options.privateMockAuth === true;
+
+  const collectionSpecs = [
+    { role: 'baseline' as const, collectionId: inputs.baselineCollectionId, dirName: getCollectionDirectoryName('Baseline', assetProjectName) },
+    { role: 'smoke' as const, collectionId: inputs.smokeCollectionId, dirName: getCollectionDirectoryName('Smoke', assetProjectName) },
+    { role: 'contract' as const, collectionId: inputs.contractCollectionId, dirName: getCollectionDirectoryName('Contract', assetProjectName) }
+  ].filter((spec) => Boolean(spec.collectionId));
+  const collectionStartedAt = Date.now();
+  let collectionStatus = 'success';
+  let acquisitions: CollectionArtifactAcquisition[];
+  try {
+    acquisitions = await runBoundedInOrder(collectionSpecs, ARTIFACT_ACQUISITION_WIDTH, (spec) =>
+      acquireCollectionArtifact({
+        ...spec,
+        collectionsDir,
+        prebuiltByRole,
+        postman: dependencies.postman,
+        core: dependencies.core,
+        privateMockAuth
+      })
+    );
+  } catch (error) {
+    collectionStatus = 'failed';
+    throw error;
+  } finally {
+    dependencies.core.info(
+      `collection-acquisition count=${collectionSpecs.length} width=${ARTIFACT_ACQUISITION_WIDTH} ms=${Date.now() - collectionStartedAt} status=${collectionStatus}`
+    );
+  }
+  for (const [index, spec] of collectionSpecs.entries()) {
+    const ref = await exportCollectionArtifact({
+      ...spec,
+      collectionsDir,
+      artifactDir: inputs.artifactDir,
+      acquisition: acquisitions[index]
+    });
+    if (ref) {
+      manifestCollections[ref] = spec.collectionId;
+    }
+  }
+
   ensureDir(collectionsDir);
   ensureDir(environmentsDir);
   ensureDir(flowsDir);
@@ -1016,74 +3074,99 @@ async function exportArtifacts(
     }
   }
 
-  const manifestCollections: Record<string, string> = {};
-  const discoveredSpecs = scanLocalSpecReferences();
-  const mappedSpec = resolveMappedSpecReference(inputs.specPath, discoveredSpecs);
-
-  if (inputs.baselineCollectionId) {
-    const col = await dependencies.postman.getCollection(inputs.baselineCollectionId);
-    const dirName = getCollectionDirectoryName('Baseline', assetProjectName);
-    await convertAndSplitAnyCollection(col as Parameters<typeof convertAndSplitAnyCollection>[0], `${collectionsDir}/${dirName}`);
-    manifestCollections[`../${collectionsDir}/${dirName}`] =
-      inputs.baselineCollectionId;
+  const environmentSpecs = [
+    ...Object.entries(envUids).map(([envName, envUid]) => ({
+      envName,
+      envUid,
+      filePath: `${environmentsDir}/${envName}.postman_environment.json`
+    })),
+    ...(options.mockEnvironmentUid ? [{
+      envName: 'manual-validation',
+      envUid: options.mockEnvironmentUid,
+      filePath: `${mocksDir}/manual-validation.postman_environment.json`
+    }] : [])
+  ];
+  const environmentStartedAt = Date.now();
+  let environmentStatus = 'success';
+  let environmentPayloads: unknown[];
+  try {
+    environmentPayloads = await runBoundedInOrder(
+      environmentSpecs,
+      ARTIFACT_ACQUISITION_WIDTH,
+      (spec) => dependencies.postman.getEnvironment(spec.envUid)
+    );
+  } catch (error) {
+    environmentStatus = 'failed';
+    throw error;
+  } finally {
+    dependencies.core.info(
+      `environment-artifact-acquisition count=${environmentSpecs.length} width=${ARTIFACT_ACQUISITION_WIDTH} ms=${Date.now() - environmentStartedAt} status=${environmentStatus}`
+    );
   }
-  if (inputs.smokeCollectionId) {
-    const col = await dependencies.postman.getCollection(inputs.smokeCollectionId);
-    const dirName = getCollectionDirectoryName('Smoke', assetProjectName);
-    await convertAndSplitAnyCollection(col as Parameters<typeof convertAndSplitAnyCollection>[0], `${collectionsDir}/${dirName}`);
-    manifestCollections[`../${collectionsDir}/${dirName}`] =
-      inputs.smokeCollectionId;
-  }
-  if (inputs.contractCollectionId) {
-    const col = await dependencies.postman.getCollection(inputs.contractCollectionId);
-    const dirName = getCollectionDirectoryName('Contract', assetProjectName);
-    await convertAndSplitAnyCollection(col as Parameters<typeof convertAndSplitAnyCollection>[0], `${collectionsDir}/${dirName}`);
-    manifestCollections[`../${collectionsDir}/${dirName}`] =
-      inputs.contractCollectionId;
-  }
-
-  for (const [envName, envUid] of Object.entries(envUids)) {
+  for (const [index, spec] of environmentSpecs.entries()) {
+    assertPathWithinCwd(spec.filePath, 'environment target');
     writeJsonFile(
-      `${environmentsDir}/${envName}.postman_environment.json`,
-      await dependencies.postman.getEnvironment(envUid),
+      spec.filePath,
+      spec.envName === 'manual-validation'
+        ? sanitizeMockEnvironmentArtifact(environmentPayloads[index])
+        : environmentPayloads[index],
       true
     );
   }
 
+  assertPathWithinCwd('.postman/resources.yaml', 'resources state target');
   writeFileSync('.postman/resources.yaml', buildResourcesManifest(
-    inputs.workspaceId,
+    durableWorkspaceId,
     manifestCollections,
     envUids,
     inputs.artifactDir,
     discoveredSpecs.map((spec) => spec.configRelativePath),
-    mappedSpec?.configRelativePath,
-    inputs.specId || undefined
+    mappedSpecCloudKey,
+    inputs.specId || undefined,
+    options.existingSpecs,
+    options.priorState
   ));
 
+  // Only reconcile when a mapped spec exists and at least one collection was
+  // actually exported. Env-only / zero-collection runs must leave prior bytes alone.
   if (mappedSpec && Object.keys(manifestCollections).length > 0) {
+    let existingWorkflows: string | undefined;
+    try {
+      existingWorkflows = readFileSync('.postman/workflows.yaml', 'utf8');
+    } catch {
+      existingWorkflows = undefined;
+    }
+    assertPathWithinCwd('.postman/workflows.yaml', 'workflows state target');
     writeFileSync(
       '.postman/workflows.yaml',
       buildSpecCollectionWorkflowManifest(
         mappedSpec.configRelativePath,
-        Object.keys(manifestCollections)
+        Object.keys(manifestCollections),
+        existingWorkflows
       )
     );
   }
 }
 
-function renderCiWorkflow(inputs: ResolvedInputs): string {
+function renderCiWorkflow(inputs: ResolvedInputs, privateMockAuth: boolean): string {
   if (inputs.ciWorkflowBase64) {
     return Buffer.from(inputs.ciWorkflowBase64, 'base64').toString('utf8');
   }
   if (inputs.provider === 'azure-devops') {
     return getCiWorkflowTemplate(inputs.provider, {
       postmanCliInstallUrl: inputs.postmanCliInstallUrl,
-      postmanRegion: inputs.postmanRegion
+      postmanCliWindowsInstallUrl: inputs.postmanCliWindowsInstallUrl,
+      runnerOs: inputs.ciRunnerOs,
+      postmanRegion: inputs.postmanRegion,
+      privateMockAuth
     });
   }
   return renderCiWorkflowTemplate({
     postmanCliInstallUrl: inputs.postmanCliInstallUrl,
-    postmanRegion: inputs.postmanRegion
+    postmanCliWindowsInstallUrl: inputs.postmanCliWindowsInstallUrl,
+    runnerOs: inputs.ciRunnerOs,
+    postmanRegion: inputs.postmanRegion,
+    privateMockAuth
   });
 }
 
@@ -1096,7 +3179,11 @@ function createRepoSummary(
     commitSha: outputs['commit-sha'],
     environmentCount: Object.keys(envUids).length,
     environmentSyncStatus: outputs['environment-sync-status'],
+    mockEnvironmentStatus: outputs['mock-environment-status'],
+    mockEnvironmentUid: outputs['mock-environment-uid'],
+    mockAuthRequired: outputs['mock-auth-required'] === 'true',
     mockUrl: outputs['mock-url'],
+    mockVisibility: outputs['mock-visibility'],
     monitorId: outputs['monitor-id'],
     pushed,
     resolvedCurrentRef: outputs['resolved-current-ref'],
@@ -1106,15 +3193,14 @@ function createRepoSummary(
 
 async function commitAndPushGeneratedFiles(
   inputs: ResolvedInputs,
-  dependencies: RepoSyncDependencies
+  dependencies: RepoSyncDependencies,
+  privateMockAuth: boolean
 ): Promise<{ commitSha: string; resolvedCurrentRef: string; pushed: boolean }> {
-  if (!dependencies.repoMutation || inputs.repoWriteMode === 'none') {
-    return { commitSha: '', resolvedCurrentRef: '', pushed: false };
-  }
-
-
-  if (inputs.generateCiWorkflow) {
-    const ciWorkflow = renderCiWorkflow(inputs);
+  // File generation is independent of git mutation: mode=none still writes the
+  // requested CI workflow, but never stages/commits/pushes.
+  if (inputs.onboardingScope === 'full' && inputs.generateCiWorkflow) {
+    const ciWorkflow = renderCiWorkflow(inputs, privateMockAuth);
+    assertPathWithinCwd(inputs.ciWorkflowPath, 'ci-workflow-path');
 
     // Extract dir from ciWorkflowPath
     const parts = inputs.ciWorkflowPath.split('/');
@@ -1124,20 +3210,39 @@ async function commitAndPushGeneratedFiles(
     }
 
     writeFileSync(inputs.ciWorkflowPath, ciWorkflow);
+
+    // GC workflow: dedicated generated workflow for preview retention (R18a).
+    // Emitted alongside the CI workflow when generate-ci-workflow is enabled;
+    // never rides the smoke/contract CI template.
+    if (inputs.provider === 'github' || inputs.provider === 'unknown') {
+      const gcPath = '.github/workflows/postman-preview-gc.yml';
+      if (inputs.ciWorkflowPath.endsWith('.github/workflows/ci.yml') || inputs.ciWorkflowPath === '.github/workflows/ci.yml') {
+        assertPathWithinCwd(gcPath, 'preview GC workflow path');
+        ensureDir('.github/workflows');
+        writeFileSync(gcPath, renderGcWorkflowTemplate());
+      }
+    }
+  }
+
+  if (!dependencies.repoMutation || inputs.repoWriteMode === 'none') {
+    return { commitSha: '', resolvedCurrentRef: '', pushed: false };
   }
 
   const provisionPath = '.github/workflows/provision.yml';
   const provisionExists = inputs.provider === 'github' && existsSync(provisionPath);
-  if (provisionExists) {
-    rmSync(provisionPath);
-  }
+  const gcWorkflowPath = '.github/workflows/postman-preview-gc.yml';
+  const gcExists = inputs.generateCiWorkflow && existsSync(gcWorkflowPath);
 
-  const stagePaths = [
-    inputs.artifactDir,
-    '.postman',
-    inputs.generateCiWorkflow ? inputs.ciWorkflowPath : null,
-    provisionExists ? provisionPath : null
-  ].filter((entry) => typeof entry === 'string' && (existsSync(entry) || entry === provisionPath)) as string[];
+  const stagePaths = (inputs.onboardingScope === 'spec-only'
+    ? ['.postman/resources.yaml']
+    : [
+        inputs.artifactDir,
+        '.postman',
+        inputs.generateCiWorkflow ? inputs.ciWorkflowPath : null,
+        gcExists ? gcWorkflowPath : null,
+        provisionExists ? provisionPath : null
+      ]
+  ).filter((entry) => typeof entry === 'string' && (existsSync(entry) || entry === provisionPath)) as string[];
 
   if (stagePaths.length === 0) {
     dependencies.core.info('No generated repository paths were found; skipping repo mutation.');
@@ -1163,6 +3268,7 @@ async function commitAndPushGeneratedFiles(
     adoToken: inputs.provider === 'azure-devops' ? inputs.adoToken : undefined,
     githubToken: inputs.provider === 'azure-devops' ? undefined : inputs.githubToken,
     fallbackToken: inputs.provider === 'azure-devops' ? undefined : inputs.ghFallbackToken,
+    removePaths: inputs.onboardingScope === 'spec-only' || !provisionExists ? [] : [provisionPath],
     stagePaths
   });
 
@@ -1175,34 +3281,113 @@ async function commitAndPushGeneratedFiles(
 
 export async function runRepoSync(
   inputs: ResolvedInputs,
-  dependencies: RepoSyncDependencies
+  dependencies: RepoSyncDependencies,
+  executionContext?: RepoSyncExecutionContext
 ): Promise<RepoSyncOutputs> {
+  inputs = normalizeProgrammaticEnvironmentDefinitions(inputs);
   const telemetry = createTelemetryContext({ action: 'postman-repo-sync-action', actionVersion: resolveActionVersion(), logger: dependencies.core });
   telemetry.setTeamId(dependencies.teamId);
+  const logger = resolveRepoSyncLogger(dependencies);
+  // Register before the first stage can run: a credential that reaches the
+  // logger after the first line is a credential that already leaked once.
+  for (const secret of [
+    inputs.postmanApiKey,
+    inputs.postmanAccessToken,
+    inputs.adoToken,
+    inputs.githubToken,
+    inputs.ghFallbackToken,
+    inputs.sslClientCert,
+    inputs.sslClientKey,
+    inputs.sslClientPassphrase,
+    inputs.sslExtraCaCerts
+  ]) {
+    logger.addSecret(secret);
+  }
+  logger.debug('resolved inputs', {
+    project: inputs.projectName,
+    collection_sync_mode: inputs.collectionSyncMode,
+    spec_sync_mode: inputs.specSyncMode,
+    team_id: dependencies.teamId || undefined
+  });
   try {
-    const result = await runRepoSyncInner(inputs, dependencies);
+    const result = await runRepoSyncInner(inputs, { ...dependencies, logger }, executionContext);
     telemetry.setAccountType(getMemoizedSessionIdentity()?.consumerType);
     telemetry.emitCompletion('success');
     return result;
   } catch (error) {
     telemetry.setAccountType(getMemoizedSessionIdentity()?.consumerType);
     telemetry.emitCompletion('failure');
+    // The rethrow reaches setFailed, which names that the run died but not
+    // where. The phase line already named the stage; this carries the cause chain.
+    logger.failure('repo sync failed', error);
     throw error;
   }
 }
 
 async function runRepoSyncInner(
   inputs: ResolvedInputs,
-  dependencies: RepoSyncDependencies
+  dependencies: RepoSyncDependencies,
+  executionContext?: RepoSyncExecutionContext
 ): Promise<RepoSyncOutputs> {
+  inputs = { ...inputs, onboardingScope: inputs.onboardingScope ?? 'full' };
+  const mask = resolveRepoSyncMasker(dependencies);
+  // Normally the instance runRepoSync built and registered secrets on; the
+  // fallback only matters for tests that call this path directly.
+  const logger = resolveRepoSyncLogger(dependencies);
+
+  // Branch-aware sync: the effective BranchDecision (inherited from bootstrap
+  // via POSTMAN_BRANCH_DECISION, or resolved locally; legacy under default
+  // inputs). Gated runs never reach here (runAction short-circuits), so the
+  // non-canonical tiers seen here are preview and channel.
+  const branchDecision = executionContext?.branchDecision ?? decideBranchTier(inputs);
+  const onboardingScope = inputs.onboardingScope;
+  if (onboardingScope === 'full') {
+    assertBranchAssetIds(inputs, branchDecision);
+  }
+  const isCanonicalWriter = branchDecision.tier === 'legacy' || branchDecision.tier === 'canonical';
+  if (!isCanonicalWriter) {
+    // Preview/channel runs: branch-scoped asset names; no repo-link mutation;
+    // no canonical state write-back; no git push of generated state.
+    if (branchDecision.tier === 'preview' && branchDecision.identity.headBranch) {
+      inputs = {
+        ...inputs,
+        projectName: previewAssetName(inputs.projectName, branchDecision.identity.headBranch),
+        workspaceLinkEnabled: false,
+        environmentSyncEnabled: false,
+        repoWriteMode: 'none'
+      };
+    } else if (branchDecision.tier === 'channel' && branchDecision.channel) {
+      inputs = {
+        ...inputs,
+        projectName: channelAssetName(inputs.projectName, branchDecision.channel.code),
+        workspaceLinkEnabled: false,
+        environmentSyncEnabled: false,
+        repoWriteMode: 'none'
+      };
+    }
+    dependencies.core.info(
+      `branch-aware sync: ${branchDecision.tier} run — branch-scoped asset set "${inputs.projectName}", no workspace repo-link mutation, no state write-back`
+    );
+  }
+
   const outputs = createOutputs(inputs);
-  const versionRequested = inputs.collectionSyncMode === 'version' || inputs.specSyncMode === 'version';
+  const versionRequested =
+    inputs.specSyncMode === 'version' ||
+    (onboardingScope === 'full' && inputs.collectionSyncMode === 'version');
   const releaseLabel = deriveReleaseLabel(inputs);
   if (versionRequested && !releaseLabel) {
     throw new Error('release-label is required when collection-sync-mode or spec-sync-mode is version');
   }
   const assetProjectName = createAssetProjectName(inputs, releaseLabel);
-  const resourcesState = readResourcesState();
+  const trackedState = readResourcesState();
+  // State v2 (canonical-only): asset ids in tracked state belong to the
+  // canonical set; non-canonical runs may reuse the workspace id (shared
+  // infrastructure) but never canonical asset ids (ref-aware v1 migration).
+  const resourcesState = isCanonicalWriter
+    ? trackedState
+    : trackedState?.workspace
+      ? { workspace: trackedState.workspace }
+      : null;
 
   // .postman/ file fallback (works for all CI providers, not just GitHub)
   if (resourcesState) {
@@ -1212,21 +3397,21 @@ async function runRepoSyncInner(
     }
 
     const cloudCollections = resourcesState.cloudResources?.collections;
-    if (!inputs.baselineCollectionId) {
+    if (onboardingScope === 'full' && !inputs.baselineCollectionId) {
       inputs.baselineCollectionId =
         findCloudResourceId(cloudCollections, (filePath) => matchesBaselineCollectionResource(filePath, assetProjectName)) || '';
       if (inputs.baselineCollectionId) {
         dependencies.core.info('Resolved baseline-collection-id from .postman/resources.yaml');
       }
     }
-    if (!inputs.smokeCollectionId) {
+    if (onboardingScope === 'full' && !inputs.smokeCollectionId) {
       inputs.smokeCollectionId =
         findCloudResourceId(cloudCollections, (filePath) => filePath.includes('[Smoke]')) || '';
       if (inputs.smokeCollectionId) {
         dependencies.core.info('Resolved smoke-collection-id from .postman/resources.yaml');
       }
     }
-    if (!inputs.contractCollectionId) {
+    if (onboardingScope === 'full' && !inputs.contractCollectionId) {
       inputs.contractCollectionId =
         findCloudResourceId(cloudCollections, (filePath) => filePath.includes('[Contract]')) || '';
       if (inputs.contractCollectionId) {
@@ -1235,8 +3420,86 @@ async function runRepoSyncInner(
     }
   }
 
-  const envUids = await upsertEnvironments(inputs, dependencies, resourcesState);
+  if (onboardingScope === 'spec-only') {
+    inputs = {
+      ...inputs,
+      baselineCollectionId: '',
+      smokeCollectionId: '',
+      contractCollectionId: '',
+      prebuiltCollectionsJson: undefined,
+      environments: [],
+      environmentUids: {},
+      envRuntimeUrls: {},
+      environmentSyncEnabled: false,
+      systemEnvMap: {},
+      generateCiWorkflow: false,
+      monitorId: '',
+      monitorCron: '',
+      monitorType: 'cli',
+      mockUrl: '',
+      mockEnvironmentEnabled: false
+    };
+    dependencies.core.info(
+      'onboarding-scope=spec-only; skipping collections, environments, mocks, monitors, exports, and generated CI.'
+    );
+  }
+
+  const preparedPrebuiltCollections = onboardingScope === 'full'
+    ? await logger.phase('prepare-collections', async () => preparePrebuiltCollections(inputs))
+    : new Map<PrebuiltCollectionRole, PreparedPrebuiltCollectionEntry>();
+
+  // Repo-link admission guard: Bifrost enforces global uniqueness of
+  // (repository URL, path) -> workspace. Probe before any asset writes so a
+  // conflict fails cleanly instead of after env/mock/monitor creation.
+  let skipRepositoryLinkPost = false;
+  let repositoryLinkPreflightWasFree = false;
+  if (
+    inputs.workspaceLinkEnabled &&
+    inputs.workspaceId &&
+    inputs.repoUrl &&
+    dependencies.internalIntegration?.findWorkspaceForRepo
+  ) {
+    const probe = await dependencies.internalIntegration.findWorkspaceForRepo(
+      inputs.repoUrl,
+      '/'
+    );
+    if (probe.state === 'linked-visible') {
+      if (probe.workspace.id === inputs.workspaceId) {
+        skipRepositoryLinkPost = true;
+        dependencies.core.info(
+          `REPOSITORY_LINK_ALREADY_TARGET: Repository ${inputs.repoUrl} at path / is already linked to target workspace ${inputs.workspaceId}; continuing.`
+        );
+      } else {
+        const ownerName = probe.workspace.name?.trim() || 'unknown';
+        throw new Error(
+          `REPOSITORY_LINK_CONFLICT_VISIBLE: Repository ${inputs.repoUrl} at path / is already linked to workspace ${probe.workspace.id} ("${ownerName}"). No Postman assets were changed. Reuse that workspace or disconnect it in Workspace Settings, then rerun.`
+        );
+      }
+    } else if (probe.state === 'linked-invisible') {
+      let message =
+        `REPOSITORY_LINK_CONFLICT_INVISIBLE: Repository ${inputs.repoUrl} at path / is linked to workspace ${probe.workspaceId}, but these credentials cannot view it. No Postman assets were changed. Ask its owner or a team admin to disconnect it.`;
+      if (inputs.orgMode) {
+        message +=
+          ' Verify workspace-team-id; if the owner is in another sub-team, ask that sub-team\'s admin to disconnect it.';
+      }
+      throw new Error(message);
+    } else if (probe.state === 'free') {
+      repositoryLinkPreflightWasFree = true;
+    } else {
+      dependencies.core.warning(
+        `REPOSITORY_LINK_PREFLIGHT_UNKNOWN: Unable to determine the existing repository link (${probe.reason}); continuing and relying on link creation conflict handling.`
+      );
+    }
+  }
+
+  const branchAssetMarker = buildBranchAssetMarker(branchDecision, inputs);
+  const envUids = onboardingScope === 'full'
+    ? await logger.phase('sync-environments', async () =>
+        upsertEnvironments(inputs, dependencies, resourcesState, branchAssetMarker)
+      )
+    : {};
   outputs['environment-uids-json'] = JSON.stringify(envUids);
+  dependencies.core.setOutput('environment-uids-json', outputs['environment-uids-json']);
 
   if (inputs.environmentSyncEnabled && inputs.workspaceId && dependencies.internalIntegration) {
     const associations = Object.entries(envUids)
@@ -1254,9 +3517,39 @@ async function runRepoSyncInner(
         outputs['environment-sync-status'] = 'success';
       } catch (error) {
         outputs['environment-sync-status'] = 'failed';
+        const associationSummary = associations
+          .map((entry) => `${entry.envUid}->${entry.systemEnvId}`)
+          .join(', ');
         dependencies.core.warning(
-          `System environment association failed: ${error instanceof Error ? error.message : String(error)
-          }`
+          formatOrchestrationIssue({
+            operation: 'System environment association',
+            entity: `workspace ${inputs.workspaceId} (${associationSummary})`,
+            cause: error,
+            remediation: 'verify access-token/team/system-env mapping then rerun',
+            mask
+          })
+        );
+      }
+    } else if (Object.keys(envUids).length > 0) {
+      // Catalog indexes the git filesystem link without system-env associations, but the
+      // Catalog UI system-environment filter (Prod/Stage/Dev) hides services that have no
+      // mapping — operators then report "not in catalog" even when the link succeeded.
+      const configuredKeys = Object.keys(inputs.systemEnvMap).filter((key) =>
+        Boolean(String(inputs.systemEnvMap[key] ?? '').trim())
+      );
+      if (configuredKeys.length === 0) {
+        dependencies.core.warning(
+          'system-env-map-json is empty while environment-sync-enabled is true. ' +
+            'Workspace↔git linking still registers the service in API Catalog, but Catalog ' +
+            'system-environment filters (Prod/Stage/Dev) hide services until Postman environments ' +
+            'are associated. Pass system-env-map-json like {"prod":"<system-env-uuid>"} or clear ' +
+            'the Catalog system-environment filter to see the service.'
+        );
+      } else {
+        dependencies.core.warning(
+          `system-env-map-json keys (${configuredKeys.join(', ')}) did not match any synced ` +
+            `environment (${Object.keys(envUids).join(', ')}). No system-environment associations ` +
+            'were made; Catalog system-environment filters may hide this service.'
         );
       }
     }
@@ -1270,32 +3563,213 @@ async function runRepoSyncInner(
     const mockEnvUid = envUids.dev || envUids.prod || Object.values(envUids)[0];
     if (mockEnvUid) {
       let resolvedMockUrl = '';
+      let resolvedMockVisibility: RequestedMockVisibility | '' = '';
+      const mockName = `${assetProjectName} Mock`;
 
       if (inputs.mockUrl) {
-        resolvedMockUrl = inputs.mockUrl;
+        let mocks: MockRecord[];
+        try {
+          mocks = await dependencies.postman.listMocks();
+        } catch (error) {
+          throw new Error(
+            formatOrchestrationIssue({
+              operation: 'Explicit mock-url lookup',
+              entity: `mock-url ${inputs.mockUrl} workspace ${inputs.workspaceId} collection ${inputs.baselineCollectionId} environment ${mockEnvUid}`,
+              cause: error,
+              remediation: 'verify the URL and mock access then rerun',
+              mask
+            }),
+            { cause: error }
+          );
+        }
+        const resolved = resolveExplicitMock(
+          mocks,
+          inputs.mockUrl,
+          inputs.baselineCollectionId,
+          mockEnvUid,
+          inputs.mockVisibility
+        );
+        resolvedMockUrl = resolved.mockUrl;
+        resolvedMockVisibility = resolved.visibility as RequestedMockVisibility;
         dependencies.core.info(`Reusing mock from explicit input: ${resolvedMockUrl}`);
       }
 
       if (!resolvedMockUrl && inputs.baselineCollectionId) {
-        const discovered = await dependencies.postman.findMockByCollection(inputs.baselineCollectionId);
+        let discovered: MockRecord | null;
+        try {
+          discovered = await dependencies.postman.findMockByCollection(
+            inputs.baselineCollectionId,
+            mockEnvUid,
+            mockName
+          );
+        } catch (error) {
+          throw new Error(
+            formatOrchestrationIssue({
+              operation: 'Mock discovery',
+              entity: `mock "${mockName}" workspace ${inputs.workspaceId} collection ${inputs.baselineCollectionId} environment ${mockEnvUid}`,
+              cause: error,
+              remediation: 'verify collection/environment access then rerun',
+              mask
+            }),
+            { cause: error }
+          );
+        }
         if (discovered) {
-          resolvedMockUrl = discovered.mockUrl;
+          const resolved = requireMockVisibility(discovered, inputs.mockVisibility);
+          resolvedMockUrl = resolved.mockUrl;
+          resolvedMockVisibility = resolved.visibility as RequestedMockVisibility;
           dependencies.core.info(`Discovered existing mock for collection ${inputs.baselineCollectionId}: ${resolvedMockUrl}`);
         }
       }
 
       if (!resolvedMockUrl) {
-        const mock = await dependencies.postman.createMock(
-          inputs.workspaceId,
-          `${assetProjectName} Mock`,
-          inputs.baselineCollectionId,
-          mockEnvUid
-        );
-        resolvedMockUrl = mock.url;
-        dependencies.core.info(`Created new mock: ${resolvedMockUrl}`);
+        // Downstream mock create can ESOCKETTIMEDOUT under org load. Retry the
+        // whole create-or-adopt cycle: createMock re-discovers by identity first,
+        // so a POST that actually landed is adopted on retry, never duplicated.
+        const mockEntity =
+          `mock "${mockName}" workspace ${inputs.workspaceId} collection ${inputs.baselineCollectionId} environment ${mockEnvUid}`;
+        const mockRemediation = 'verify collection/environment access then rerun';
+        try {
+          const mock = await retry(
+            () => dependencies.postman.createMock(
+              inputs.workspaceId,
+              mockName,
+              inputs.baselineCollectionId,
+              mockEnvUid,
+              inputs.mockVisibility
+            ),
+            {
+              maxAttempts: 3,
+              delayMs: 2000,
+              backoffMultiplier: 2,
+              shouldRetry: (error) => shouldRetryMockCreate(error),
+              onRetry: ({ attempt, maxAttempts, error }) => {
+                dependencies.core.warning(
+                  formatOrchestrationIssue({
+                    operation: `Mock create attempt ${attempt}/${maxAttempts}`,
+                    entity: mockEntity,
+                    cause: error,
+                    remediation: mockRemediation,
+                    mask,
+                    detail: '; retrying'
+                  })
+                );
+              }
+            }
+          );
+          resolvedMockUrl = mock.url;
+          resolvedMockVisibility = mock.visibility ?? inputs.mockVisibility;
+          dependencies.core.info(`Created new mock: ${resolvedMockUrl}`);
+        } catch (error) {
+          throw new Error(
+            formatOrchestrationIssue({
+              operation: 'Mock create',
+              entity: mockEntity,
+              cause: error,
+              remediation: mockRemediation,
+              mask
+            }),
+            { cause: error }
+          );
+        }
       }
 
       outputs['mock-url'] = resolvedMockUrl;
+      outputs['mock-visibility'] = resolvedMockVisibility;
+      outputs['mock-auth-required'] = String(resolvedMockVisibility === 'private');
+      dependencies.core.setOutput('mock-url', resolvedMockUrl);
+      dependencies.core.setOutput('mock-visibility', resolvedMockVisibility);
+      dependencies.core.setOutput('mock-auth-required', outputs['mock-auth-required']);
+      if (resolvedMockVisibility === 'private') {
+        if (!dependencies.postman.configurePrivateMockRuntimeAuth) {
+          throw new Error(
+            'PRIVATE_MOCK_RUNTIME_AUTH_UNAVAILABLE: The Postman client cannot configure runtime x-api-key injection.'
+          );
+        }
+        const collectionTargets = [
+          { role: 'baseline' as const, collectionUid: inputs.baselineCollectionId, kind: 'Baseline' as const },
+          { role: 'smoke' as const, collectionUid: inputs.smokeCollectionId, kind: 'Smoke' as const },
+          { role: 'contract' as const, collectionUid: inputs.contractCollectionId, kind: 'Contract' as const }
+        ].filter((target) => Boolean(target.collectionUid));
+        const prebuiltPlans = new Map<PrebuiltCollectionRole, PrivateMockPrebuiltPlan>();
+        for (const target of collectionTargets) {
+          const plan = await planPrivateMockPrebuiltArtifact({
+            role: target.role,
+            collectionId: target.collectionUid,
+            expectedPath: `${inputs.artifactDir}/collections/${getCollectionDirectoryName(target.kind, assetProjectName)}`,
+            artifactDir: inputs.artifactDir,
+            prepared: preparedPrebuiltCollections.get(target.role)
+          });
+          if (plan) {
+            prebuiltPlans.set(target.role, plan);
+          }
+        }
+
+        const configured: string[] = [];
+        const configuredUids = new Set<string>();
+        for (const { role, collectionUid } of collectionTargets) {
+          if (configuredUids.has(collectionUid)) {
+            continue;
+          }
+          configuredUids.add(collectionUid);
+          try {
+            const plansForUid = collectionTargets
+              .filter((target) => target.collectionUid === collectionUid)
+              .map((target) => prebuiltPlans.get(target.role))
+              .filter((plan): plan is PrivateMockPrebuiltPlan => Boolean(plan));
+            const trustedRootScripts = plansForUid[0]?.rootScripts;
+            if (trustedRootScripts && plansForUid.some(
+              (plan) => JSON.stringify(plan.rootScripts) !== JSON.stringify(trustedRootScripts)
+            )) {
+              failPrebuiltCollections(
+                `roles sharing collection ${collectionUid} disagree on trusted root scripts`
+              );
+            }
+            if (trustedRootScripts) {
+              await dependencies.postman.configurePrivateMockRuntimeAuth(
+                collectionUid,
+                trustedRootScripts
+              );
+            } else {
+              await dependencies.postman.configurePrivateMockRuntimeAuth(collectionUid);
+            }
+            configured.push(collectionUid);
+          } catch (error) {
+            throw new Error(
+              `PRIVATE_MOCK_AUTH_ROOT_PATCH: Failed to install managed root hook on ${role} collection ${collectionUid}: ${mask(causeText(error))}`,
+              { cause: error }
+            );
+          }
+        }
+        // Keep repository bytes untouched until every cloud collection is
+        // configured. A later PATCH failure therefore cannot leave a partial
+        // local private-mock artifact that might be committed on retry.
+        applyPrivateMockPrebuiltPlans([...prebuiltPlans.values()]);
+        if (configured.length > 0) {
+          (dependencies.core.notice ?? dependencies.core.info)(
+            `Private mock: installed a request hook on ${configured.length} collection(s) that sends the ` +
+            `${PRIVATE_MOCK_AUTH_VARIABLE} variable as x-api-key, and only to *.mock.pstmn.io hosts. ` +
+            'The generated CI workflow supplies it from the POSTMAN_API_KEY secret. For manual runs in ' +
+            'the Postman app, set that variable to a key with access to the mock. No key is stored in ' +
+            'the collection, environment, outputs, or repository.'
+          );
+        }
+      }
+      if (inputs.mockEnvironmentEnabled && isCanonicalWriter) {
+        const mockEnvironmentUid = await upsertMockEnvironment(
+          inputs,
+          dependencies,
+          assetProjectName,
+          resolvedMockUrl,
+          resolvedMockVisibility === 'private'
+        );
+        outputs['mock-environment-uid'] = mockEnvironmentUid;
+        outputs['mock-environment-status'] = mockEnvironmentUid ? 'success' : 'failed';
+      } else if (inputs.mockEnvironmentEnabled) {
+        dependencies.core.warning(
+          'mock-environment-enabled is skipped for preview and channel runs so manual-validation environments cannot escape branch retention cleanup.'
+        );
+      }
     }
   }
 
@@ -1305,6 +3779,10 @@ async function runRepoSyncInner(
 
     if (monitorEnvUid && inputs.monitorType !== 'cli') {
       let resolvedMonitorId = '';
+      const monitorName = `${assetProjectName} - Smoke Monitor`;
+
+      const monitorRemediation =
+        'verify monitor IDs/access or set monitor-cron then rerun';
 
       if (inputs.monitorId) {
         const valid = await dependencies.postman.monitorExists(inputs.monitorId);
@@ -1312,30 +3790,102 @@ async function runRepoSyncInner(
           resolvedMonitorId = inputs.monitorId;
           dependencies.core.info(`Reusing monitor from explicit input: ${resolvedMonitorId}`);
         } else {
-          dependencies.core.warning(`Explicit monitor-id ${inputs.monitorId} not found in Postman, falling through to discovery.`);
+          dependencies.core.warning(
+            formatOrchestrationIssue({
+              operation: 'Explicit monitor-id lookup',
+              entity: `monitor-id ${inputs.monitorId} workspace ${inputs.workspaceId} collection ${inputs.smokeCollectionId} environment ${monitorEnvUid}`,
+              cause: 'not found in Postman',
+              remediation: monitorRemediation,
+              mask,
+              detail: '; falling through to discovery'
+            })
+          );
         }
       }
 
       if (!resolvedMonitorId && inputs.smokeCollectionId) {
-        const discovered = await dependencies.postman.findMonitorByCollection(inputs.smokeCollectionId);
-        if (discovered) {
-          resolvedMonitorId = discovered.uid;
-          dependencies.core.info(`Discovered existing monitor for collection ${inputs.smokeCollectionId}: ${resolvedMonitorId}`);
+        try {
+          const discovered = await dependencies.postman.findMonitorByCollection(
+            inputs.smokeCollectionId,
+            monitorEnvUid,
+            monitorName
+          );
+          if (discovered) {
+            resolvedMonitorId = discovered.uid;
+            dependencies.core.info(`Discovered existing monitor for collection ${inputs.smokeCollectionId}: ${resolvedMonitorId}`);
+          }
+        } catch (error) {
+          throw new Error(
+            formatOrchestrationIssue({
+              operation: 'Monitor discovery',
+              entity: `monitor "${monitorName}" workspace ${inputs.workspaceId} collection ${inputs.smokeCollectionId} environment ${monitorEnvUid}`,
+              cause: error,
+              remediation: monitorRemediation,
+              mask
+            }),
+            { cause: error }
+          );
+        }
+      }
+
+      // Replace stable (name, environment) monitors when collection UID changed.
+      // Replacement creates or adopts the desired monitor before deleting the
+      // stale one. Every failure is fatal because falling through would recreate
+      // the duplicate that this path exists to prevent.
+      if (!resolvedMonitorId && inputs.smokeCollectionId && dependencies.postman.rebindMonitorByName) {
+        try {
+          const rebound = await dependencies.postman.rebindMonitorByName(
+            monitorName,
+            inputs.smokeCollectionId,
+            monitorEnvUid,
+            effectiveCron || undefined
+          );
+          if (rebound) {
+            resolvedMonitorId = rebound.uid;
+            dependencies.core.info(
+              `Replaced stale monitor ${rebound.previousUid} ("${monitorName}") from collection ${rebound.previousCollectionUid} with ${rebound.uid} on ${inputs.smokeCollectionId}`
+            );
+          }
+        } catch (error) {
+          throw new Error(
+            formatOrchestrationIssue({
+              operation: 'Monitor rebind',
+              entity: `monitor "${monitorName}" workspace ${inputs.workspaceId} collection ${inputs.smokeCollectionId} environment ${monitorEnvUid}`,
+              cause: error,
+              remediation: monitorRemediation,
+              mask
+            }),
+            { cause: error }
+          );
         }
       }
 
       if (!resolvedMonitorId) {
-        resolvedMonitorId = await dependencies.postman.createMonitor(
-          inputs.workspaceId,
-          `${assetProjectName} - Smoke Monitor`,
-          inputs.smokeCollectionId,
-          monitorEnvUid,
-          effectiveCron || undefined
-        );
-        dependencies.core.info(`Created new monitor: ${resolvedMonitorId}${effectiveCron ? '' : ' (disabled — no cron configured; will trigger a one-time run)'}`);
+        try {
+          resolvedMonitorId = await dependencies.postman.createMonitor(
+            inputs.workspaceId,
+            monitorName,
+            inputs.smokeCollectionId,
+            monitorEnvUid,
+            effectiveCron || undefined
+          );
+          dependencies.core.info(`Created new monitor: ${resolvedMonitorId}${effectiveCron ? '' : ' (disabled — no cron configured; will trigger a one-time run)'}`);
+        } catch (error) {
+          throw new Error(
+            formatOrchestrationIssue({
+              operation: 'Monitor create',
+              entity: `monitor "${monitorName}" workspace ${inputs.workspaceId} collection ${inputs.smokeCollectionId} environment ${monitorEnvUid}`,
+              cause: error,
+              remediation: monitorRemediation,
+              mask
+            }),
+            { cause: error }
+          );
+        }
       }
 
       outputs['monitor-id'] = resolvedMonitorId;
+      dependencies.core.setOutput('monitor-id', resolvedMonitorId);
 
       if (!effectiveCron && resolvedMonitorId) {
         try {
@@ -1343,7 +3893,13 @@ async function runRepoSyncInner(
           dependencies.core.info(`Triggered one-time run for monitor: ${resolvedMonitorId}`);
         } catch (error) {
           dependencies.core.warning(
-            `Failed to trigger one-time run for monitor ${resolvedMonitorId}: ${error instanceof Error ? error.message : String(error)}`
+            formatOrchestrationIssue({
+              operation: 'Monitor one-time run',
+              entity: `monitor ${resolvedMonitorId} name "${monitorName}" workspace ${inputs.workspaceId} collection ${inputs.smokeCollectionId} environment ${monitorEnvUid}`,
+              cause: error,
+              remediation: monitorRemediation,
+              mask
+            })
           );
         }
       }
@@ -1357,27 +3913,160 @@ async function runRepoSyncInner(
     dependencies.internalIntegration
   ) {
     try {
-      await dependencies.internalIntegration.connectWorkspaceToRepository(
-        inputs.workspaceId,
-        inputs.repoUrl
-      );
-      outputs['workspace-link-status'] = 'success';
+      if (skipRepositoryLinkPost) {
+        outputs['workspace-link-status'] = 'success';
+        dependencies.core.info(
+          `workspace-link-status=success workspace-id=${inputs.workspaceId} repo=${inputs.repoUrl} (preflight already-target; link POST skipped)`
+        );
+      } else {
+        await dependencies.internalIntegration.connectWorkspaceToRepository(
+          inputs.workspaceId,
+          inputs.repoUrl,
+          repositoryLinkPreflightWasFree ? { preflightWasFree: true } : undefined
+        );
+        outputs['workspace-link-status'] = 'success';
+        dependencies.core.info(
+          `workspace-link-status=success workspace-id=${inputs.workspaceId} repo=${inputs.repoUrl}`
+        );
+      }
     } catch (error) {
       outputs['workspace-link-status'] = 'failed';
-      dependencies.core.warning(
-        `Workspace link failed: ${error instanceof Error ? error.message : String(error)}`
+      const rawMessage =
+        error instanceof Error ? error.message : String(error);
+      // Preserve the exact unresolved race contract; do not wrap/prefix it at
+      // the canonical finalize boundary. Non-contract link failures keep the
+      // legacy "Workspace link failed:" warning/throw shape.
+      const isUnresolvedContract = rawMessage.startsWith(
+        'REPOSITORY_LINK_CONFLICT_UNRESOLVED:'
       );
+      const message = isUnresolvedContract
+        ? rawMessage
+        : `Workspace link failed: ${rawMessage}`;
+      // A canonical non-legacy run is the finalize boundary: reporting success
+      // here would allow a later version tag to claim fully linked onboarding.
+      if (branchDecision.tier === 'canonical') {
+        if (isUnresolvedContract && error instanceof Error) {
+          throw error;
+        }
+        throw new Error(message, { cause: error });
+      }
+      dependencies.core.warning(message);
     }
   }
 
-  await exportArtifacts(inputs, dependencies, envUids, assetProjectName);
+  await logger.phase('export-artifacts', async () =>
+    exportArtifacts(inputs, dependencies, envUids, assetProjectName, {
+      isCanonicalWriter,
+      workspaceLinkStatus: outputs['workspace-link-status'],
+      priorWorkspaceId: resourcesState?.workspace?.id,
+      existingSpecs: resourcesState?.cloudResources?.specs,
+      mockEnvironmentUid: outputs['mock-environment-uid'] || undefined,
+      releaseLabel,
+      priorState: resourcesState,
+      preparedPrebuiltCollections,
+      privateMockAuth: outputs['mock-auth-required'] === 'true'
+    })
+  );
 
-  const commit = await commitAndPushGeneratedFiles(inputs, dependencies);
+  const commit = await logger.phase('commit-and-push', async () =>
+    commitAndPushGeneratedFiles(
+      inputs,
+      dependencies,
+      outputs['mock-auth-required'] === 'true'
+    )
+  );
   outputs['commit-sha'] = commit.commitSha;
   if (commit.resolvedCurrentRef) {
     outputs['resolved-current-ref'] = commit.resolvedCurrentRef;
   }
   outputs['repo-sync-summary-json'] = createRepoSummary(outputs, envUids, commit.pushed);
+
+  // Publish the native Spec Hub tag only after all repo-sync responsibilities
+  // succeeded. A version tag therefore means full onboarding, not just upload.
+  if (
+    branchDecision.tier === 'canonical' &&
+    inputs.specId &&
+    inputs.specContentChanged !== false &&
+    dependencies.postman.tagSpecVersion
+  ) {
+    const shortSha = (branchDecision.identity.headSha ?? '').slice(0, 7);
+    const tagName = inputs.releaseLabel
+      ? `${inputs.releaseLabel}${shortSha ? ` (${shortSha})` : ''}`
+      : shortSha || `sync-${new Date().toISOString().slice(0, 10)}`;
+    try {
+      const tag = await dependencies.postman.tagSpecVersion(inputs.specId, tagName);
+      outputs['spec-version-tag'] = tag.name || tagName;
+      if (tag.id) {
+        outputs['spec-version-url'] = `https://web.postman.co/workspace/${encodeURIComponent(inputs.workspaceId)}/specification/${encodeURIComponent(inputs.specId)}?tagId=${encodeURIComponent(tag.id)}&versionLabel=${encodeURIComponent(tag.name || tagName)}`;
+      }
+      dependencies.core.info(`Tagged spec version at finalize: ${tag.name || tagName}`);
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      const specEntity = `spec ${inputs.specId} tag "${tagName}" workspace ${inputs.workspaceId}`;
+      const specRemediation = 'inspect existing tags/access and rerun';
+      if (status === 409) {
+        let tags: Array<{ id: string; name: string }> = [];
+        let listError: unknown;
+        if (dependencies.postman.listSpecVersionTags) {
+          try {
+            tags = await dependencies.postman.listSpecVersionTags(inputs.specId);
+          } catch (lookupError) {
+            listError = lookupError;
+          }
+        }
+        const latest = tags[0];
+        if (
+          !listError &&
+          latest &&
+          (latest.name === tagName || /\([0-9a-f]{7}\)$/.test(latest.name) || /^[0-9a-f]{7}$/.test(latest.name))
+        ) {
+          outputs['spec-version-tag'] = latest.name;
+          outputs['spec-version-url'] = `https://web.postman.co/workspace/${encodeURIComponent(inputs.workspaceId)}/specification/${encodeURIComponent(inputs.specId)}?tagId=${encodeURIComponent(latest.id)}&versionLabel=${encodeURIComponent(latest.name)}`;
+          dependencies.core.info(`Latest changelog group already tagged as "${latest.name}"; adopting.`);
+        } else if (listError) {
+          dependencies.core.warning(
+            formatOrchestrationIssue({
+              operation: 'Spec Hub tagging conflict',
+              entity: specEntity,
+              cause: `create=${causeText(error)}; listSpecVersionTags=${causeText(listError)}`,
+              remediation: specRemediation,
+              mask,
+              detail: '; could not list existing tags to confirm adoption'
+            })
+          );
+        } else {
+          dependencies.core.warning(
+            formatOrchestrationIssue({
+              operation: 'Spec Hub tagging conflict',
+              entity: specEntity,
+              cause: error,
+              remediation: specRemediation,
+              mask,
+              detail: '; latest changelog group already carries a hand-applied or nonmatching tag; leaving it in place'
+            })
+          );
+        }
+      } else {
+        dependencies.core.warning(
+          formatOrchestrationIssue({
+            operation: 'Spec version tagging',
+            entity: specEntity,
+            cause: error,
+            remediation: specRemediation,
+            mask,
+            detail: ' (non-fatal)'
+          })
+        );
+      }
+    }
+  }
+
+  // Branch-aware sync: surface the run's BranchDecision (inherited from
+  // bootstrap via POSTMAN_BRANCH_DECISION or resolved locally) on executed runs.
+  if (inputs.branchStrategy !== 'legacy' || branchDecision.reason === 'inherited') {
+    outputs['sync-status'] = 'synced';
+    outputs['branch-decision'] = serializeBranchDecision(branchDecision);
+  }
 
   for (const [name, value] of Object.entries(outputs)) {
     dependencies.core.setOutput(name, value);
@@ -1388,9 +4077,10 @@ async function runRepoSyncInner(
 export async function resolvePostmanApiKeyAndTeamId(
   inputs: ResolvedInputs,
   actionCore: Pick<CoreLike, 'info' | 'setSecret' | 'warning'>,
-  actionExec: ExecLike,
+  _actionExec: ExecLike,
   masker: SecretMasker,
   options: {
+    allowApiKeyCreation?: boolean;
     persistGeneratedApiKeySecret?: boolean;
     env: NodeJS.ProcessEnv;
   }
@@ -1426,14 +4116,26 @@ export async function resolvePostmanApiKeyAndTeamId(
         'status' in error &&
         (error.status === 401 || error.status === 403)
       ) {
-        actionCore.warning('Provided postman-api-key is invalid or expired.');
+        const status = (error as { status: number }).status;
+        actionCore.warning(
+          formatOrchestrationIssue({
+            operation: 'PMAK GET /me validation',
+            entity: `status ${status}`,
+            cause: error,
+            remediation: 'replace postman-api-key or provide a valid postman-access-token then rerun',
+            mask: masker
+          })
+        );
       } else {
         throw error;
       }
     }
   }
 
-  if (!keyValid) {
+  if (!keyValid && options.allowApiKeyCreation === false) {
+    apiKey = '';
+    actionCore.info('Skipping Postman API key creation because onboarding-scope=spec-only.');
+  } else if (!keyValid) {
     if (!inputs.postmanAccessToken) {
       throw new Error('postman-api-key is missing or invalid, and no postman-access-token provided to generate a new one.');
     }
@@ -1444,6 +4146,7 @@ export async function resolvePostmanApiKeyAndTeamId(
       accessToken: inputs.postmanAccessToken,
       backend: inputs.integrationBackend,
       bifrostBaseUrl: inputs.postmanBifrostBase,
+      workerBaseUrl: inputs.postmanWorkerBase,
       orgMode: inputs.orgMode,
       teamId,
       secretMasker: masker
@@ -1452,6 +4155,9 @@ export async function resolvePostmanApiKeyAndTeamId(
     const keyName = `repo-sync-action-${Date.now()}`;
     apiKey = await internalIntegration.createApiKey(keyName);
     actionCore.setSecret(apiKey);
+
+    const persistSecretRemediation =
+      'grant Actions secrets write permission or set POSTMAN_API_KEY manually then rerun';
 
     if (inputs.provider === 'azure-devops') {
       if (options.persistGeneratedApiKeySecret ?? true) {
@@ -1467,24 +4173,46 @@ export async function resolvePostmanApiKeyAndTeamId(
       const repo = inputs.repository;
       if (repo) {
         try {
-          const ghCommand = await actionExec.getExecOutput('gh', [
-            'secret', 'set', 'POSTMAN_API_KEY', '--repo', repo
-          ], {
-            input: Buffer.from(apiKey),
-            env: buildGhCliEnv(options.env, ghToken),
-            ignoreReturnCode: true
-          });
-          if (ghCommand.exitCode !== 0) {
-            actionCore.warning(`Failed to save POSTMAN_API_KEY secret: ${ghCommand.stderr}`);
-          }
+          await writeGitHubRepositorySecrets(
+            repo,
+            ghToken,
+            [['POSTMAN_API_KEY', apiKey]],
+            options.env
+          );
         } catch (error: unknown) {
           actionCore.warning(
-            `Error saving POSTMAN_API_KEY secret: ${error instanceof Error ? error.message : String(error)}`
+            formatOrchestrationIssue({
+              operation: 'GitHub Actions secret persistence for POSTMAN_API_KEY',
+              entity: `repository ${repo}`,
+              cause: error,
+              remediation: persistSecretRemediation,
+              mask: masker
+            })
           );
         }
+      } else {
+        actionCore.warning(
+          formatOrchestrationIssue({
+            operation: 'GitHub Actions secret persistence for POSTMAN_API_KEY',
+            entity: 'repository (missing)',
+            cause: 'repository context is empty',
+            remediation: 'set repository context or persist POSTMAN_API_KEY manually then rerun',
+            mask: masker
+          })
+        );
       }
     } else if (options.persistGeneratedApiKeySecret ?? true) {
-      actionCore.warning('No GitHub token provided; cannot save generated POSTMAN_API_KEY secret.');
+      actionCore.warning(
+        formatOrchestrationIssue({
+          operation: 'GitHub Actions secret persistence for POSTMAN_API_KEY',
+          entity: inputs.repository
+            ? `repository ${inputs.repository}`
+            : 'repository (unknown)',
+          cause: 'no GitHub token provided',
+          remediation: 'provide github-token/gh-fallback-token or set POSTMAN_API_KEY manually then rerun',
+          mask: masker
+        })
+      );
     } else {
       actionCore.info('Skipping generated POSTMAN_API_KEY GitHub secret persistence for this run.');
     }
@@ -1534,9 +4262,37 @@ export async function resolvePostmanApiKeyAndTeamId(
       const gateway = new AccessTokenGatewayClient({
         tokenProvider,
         bifrostBaseUrl: inputs.postmanBifrostBase,
-        secretMasker: masker
+        // No fallback on the org-mode probe: the expected non-org 400 must
+        // surface verbatim, not be re-fired against the /_api alias.
+        refreshEmptyToken: false,
+        fallbackOn: 'error',
+        jitterRounding: 'floor',
+        defaultInnerErrorStatus: 502,
+        classifyInnerAuthError: false,
+        refreshOnInnerAuthError: false,
+        appVersionProvider: defaultPostmanAppVersionProvider,
+        secretMasker: masker,
+        onRetryEvent: (event) => {
+          actionCore.info(
+            `[postman retry] action=repo-sync class=${event.class} status=${event.status ?? 'none'} attempt=${event.attempt} delayMs=${event.delay}`
+          );
+        }
       });
-      const squads = await gateway.getSquads(teamId);
+      const squadsPayload = await gateway.requestJson<{ data?: unknown }>({
+        service: 'ums',
+        method: 'get',
+        path: `/api/teams/${encodeURIComponent(teamId)}/squads?settings=true&userRoles=true`,
+        fallback: 'none'
+      });
+      const squads = Array.isArray(squadsPayload?.data)
+        ? squadsPayload.data.filter(
+            (squad) =>
+              typeof squad === 'object' &&
+              squad !== null &&
+              'id' in squad &&
+              squad.id != null
+          )
+        : [];
       if (squads.length > 0) {
         inputs.orgMode = true;
         actionCore.info(
@@ -1555,7 +4311,13 @@ export async function resolvePostmanApiKeyAndTeamId(
         /squad feature is not available/i.test(error.responseBody);
       if (!isNonOrgSquads) {
         actionCore.warning(
-          `Org-mode auto-detection via ums squads failed (non-fatal; set org-mode explicitly if Bifrost calls fail): ${error instanceof Error ? error.message : String(error)}`
+          formatOrchestrationIssue({
+            operation: 'Org-mode auto-detection via ums squads',
+            entity: `team ${teamId}`,
+            cause: error,
+            remediation: 'set org-mode and team-id explicitly then rerun',
+            mask: masker
+          })
         );
       }
     }
@@ -1617,9 +4379,23 @@ export function createRepoSyncDependencies(
   const gateway = new AccessTokenGatewayClient({
     tokenProvider,
     bifrostBaseUrl: inputs.postmanBifrostBase,
+    fallbackBaseUrl: inputs.postmanFallbackBase,
+    refreshEmptyToken: false,
+    fallbackOn: 'error',
+    jitterRounding: 'floor',
+    defaultInnerErrorStatus: 502,
+    classifyInnerAuthError: false,
+    refreshOnInnerAuthError: false,
+    includeFallbackStatusInRetryEvent: true,
+    appVersionProvider: defaultPostmanAppVersionProvider,
     teamId: resolved.teamId,
     orgMode: inputs.orgMode,
-    secretMasker: masker
+    secretMasker: masker,
+    onRetryEvent: (event) => {
+      factories.core.info(
+        `[postman retry] action=repo-sync class=${event.class} status=${event.status ?? 'none'} attempt=${event.attempt} delayMs=${event.delay}`
+      );
+    }
   });
   const gatewayAssets = new PostmanGatewayAssetsClient({
     gateway,
@@ -1631,15 +4407,17 @@ export function createRepoSyncDependencies(
     createEnvironment: gatewayAssets.createEnvironment.bind(gatewayAssets),
     getEnvironment: gatewayAssets.getEnvironment.bind(gatewayAssets),
     updateEnvironment: gatewayAssets.updateEnvironment.bind(gatewayAssets),
-    // Collection read via the v3 export endpoint — returns canonical v3 IR,
-    // written to disk by `convertAndSplitAnyCollection`. PMAK is never used for
-    // collection reads.
+    findEnvironmentByName: gatewayAssets.findEnvironmentByName.bind(gatewayAssets),
+    // Collection read via one retry-free populated Sync GET — returns a full
+    // v2.1 snapshot that the official runtime.models transform converts to v3
+    // before repository materialization. PMAK is never used for reads.
     getCollection: gatewayAssets.getCollection.bind(gatewayAssets),
     // Mocks via the `mock` service, collection-based monitors via the `monitors`
     // service (jobTemplates). Both reference the collection by its full public
     // uid (the gateway services key access off it, exactly like the public REST
     // API); the bare model id 403s "request access from the collection editor".
     createMock: gatewayAssets.createMock.bind(gatewayAssets),
+    configurePrivateMockRuntimeAuth: gatewayAssets.configurePrivateMockRuntimeAuth.bind(gatewayAssets),
     listMocks: gatewayAssets.listMocks.bind(gatewayAssets),
     mockExists: gatewayAssets.mockExists.bind(gatewayAssets),
     findMockByCollection: gatewayAssets.findMockByCollection.bind(gatewayAssets),
@@ -1647,13 +4425,28 @@ export function createRepoSyncDependencies(
     listMonitors: gatewayAssets.listMonitors.bind(gatewayAssets),
     monitorExists: gatewayAssets.monitorExists.bind(gatewayAssets),
     findMonitorByCollection: gatewayAssets.findMonitorByCollection.bind(gatewayAssets),
-    runMonitor: gatewayAssets.runMonitor.bind(gatewayAssets)
+    rebindMonitorByName: gatewayAssets.rebindMonitorByName.bind(gatewayAssets),
+    runMonitor: gatewayAssets.runMonitor.bind(gatewayAssets),
+    listEnvironments: gatewayAssets.listEnvironments.bind(gatewayAssets),
+    // GC path (preview/channel retention machine — lib/repo/preview-gc.ts).
+    deleteEnvironment: gatewayAssets.deleteEnvironment.bind(gatewayAssets),
+    deleteMock: gatewayAssets.deleteMock.bind(gatewayAssets),
+    deleteMonitor: gatewayAssets.deleteMonitor.bind(gatewayAssets),
+    deleteCollection: gatewayAssets.deleteCollection.bind(gatewayAssets),
+    listCollections: gatewayAssets.listCollections.bind(gatewayAssets),
+    listSpecifications: gatewayAssets.listSpecifications.bind(gatewayAssets),
+    getSpecContent: gatewayAssets.getSpecContent.bind(gatewayAssets),
+    listSpecCollections: gatewayAssets.listSpecCollections.bind(gatewayAssets),
+    deleteSpec: gatewayAssets.deleteSpec.bind(gatewayAssets),
+    tagSpecVersion: gatewayAssets.tagSpecVersion.bind(gatewayAssets),
+    listSpecVersionTags: gatewayAssets.listSpecVersionTags.bind(gatewayAssets)
   };
 
   const repoMutation =
     repository &&
     (inputs.repoWriteMode === 'commit-only' || inputs.repoWriteMode === 'commit-and-push')
       ? new RepoMutationService({
+          cwd: process.cwd(),
           provider: inputs.provider,
           repository,
           repoUrl: inputs.repoUrl || undefined,
@@ -1678,9 +4471,11 @@ export function createRepoSyncDependencies(
     getAccessToken: () => tokenProvider.current(),
     backend: inputs.integrationBackend,
     bifrostBaseUrl: inputs.postmanBifrostBase,
+    workerBaseUrl: inputs.postmanWorkerBase,
     orgMode: inputs.orgMode,
     teamId: resolved.teamId,
-    secretMasker: masker
+    secretMasker: masker,
+    gateway
   });
 
   return {
@@ -1688,15 +4483,85 @@ export function createRepoSyncDependencies(
     core: factories.core,
     postman,
     internalIntegration,
-    repoMutation
+    repoMutation,
+    secretMasker: masker
   };
+}
+
+/**
+ * Resolve the run's immutable BranchDecision BEFORE any credential is
+ * validated or minted (decide step of decide -> execute -> finalize). An
+ * inherited POSTMAN_BRANCH_DECISION env decision (exported by bootstrap) wins
+ * so one decision spans bootstrap, repo-sync, smoke-flow, and insights within
+ * a single run.
+ */
+export function decideBranchTier(
+  inputs: Pick<ResolvedInputs, 'branchStrategy' | 'canonicalBranch' | 'channels'>,
+  env: NodeJS.ProcessEnv = process.env
+): BranchDecision {
+  return resolveEffectiveBranchDecision(
+    {
+      strategy: inputs.branchStrategy,
+      identity: resolveBranchIdentity(env, { defaultBranch: inputs.canonicalBranch }),
+      canonicalBranch: inputs.canonicalBranch,
+      channels: parseChannelRules(inputs.channels)
+    },
+    env
+  );
+}
+
+/**
+ * Gated tier (publish-gate / fork-PR / tag): repo-sync writes canonical
+ * artifacts (collections export, envs, mocks, monitors, workspace link, git
+ * push), so a gated run skips the entire sync. No token is minted and no
+ * Postman API is called: zero writes by construction.
+ */
+export function runGatedSkip(
+  inputs: ResolvedInputs,
+  decision: BranchDecision,
+  actionCore: Pick<CoreLike, 'info' | 'setOutput'>
+): RepoSyncOutputs {
+  actionCore.info(
+    `branch-aware sync: gated run (${decision.reason}) — repo-sync skipped, zero workspace writes`
+  );
+  const outputs = createOutputs(inputs);
+  outputs['sync-status'] = 'skipped-branch-gate';
+  outputs['branch-decision'] = serializeBranchDecision(decision);
+  outputs['repo-sync-summary-json'] = JSON.stringify({
+    status: 'skipped-branch-gate',
+    reason: decision.reason
+  });
+  for (const [name, value] of Object.entries(outputs)) {
+    actionCore.setOutput(name, value);
+  }
+  return outputs;
 }
 
 export async function runAction(
   actionCore: CoreLike = core,
   actionExec: ExecLike = exec
 ): Promise<RepoSyncOutputs> {
+  activateWorkingDirectory(
+    actionCore.getInput('working-directory'),
+    process.env.GITHUB_WORKSPACE ?? process.cwd()
+  );
   const inputs = readActionInputs(actionCore);
+  if (inputs.generateCiWorkflowDefaulted) {
+    actionCore.info(
+      'working-directory is set; generate-ci-workflow defaulted to false. Use the root monorepo dispatcher workflow.'
+    );
+  }
+
+  // Decide step (branch-aware sync): resolve the immutable BranchDecision from
+  // provider CI env BEFORE any credential validation or token mint.
+  const branchDecision = decideBranchTier(inputs);
+  if (branchDecision.tier === 'gated') {
+    return runGatedSkip(inputs, branchDecision, actionCore);
+  }
+  if (branchDecision.tier !== 'legacy') {
+    actionCore.info(`branch-aware sync: tier=${branchDecision.tier} (${branchDecision.reason})`);
+    process.env[BRANCH_DECISION_ENV] = serializeBranchDecision(branchDecision);
+  }
 
   // PMAK-only runs: eagerly mint the short-lived access token from the service
   // -account PMAK so the whole access-token surface (credential preflight,
@@ -1706,7 +4571,10 @@ export async function runAction(
   // invalid key) and falls through to the existing missing-token guard.
   await mintAccessTokenIfNeeded(inputs, {
     info: (message) => actionCore.info(message),
-    warning: (message) => actionCore.warning(message)
+    warning: (message) => actionCore.warning(message),
+    retryEvent: (event) => actionCore.info(
+      `[postman retry] action=repo-sync class=${event.class} status=${event.status ?? 'none'} attempt=${event.attempt} delayMs=${event.delay}`
+    )
   }, (secret) => actionCore.setSecret(secret));
 
   const masker = createSecretMasker([
@@ -1732,10 +4600,17 @@ export async function runAction(
     explicitTeamId: inputs.teamId || undefined,
     mode: inputs.credentialPreflight,
     mask: masker,
-    log: actionCore
+    log: {
+      ...actionCore,
+      retryEvent: (event) => actionCore.info(
+        `[postman retry] action=repo-sync class=${event.class} status=${event.status ?? 'none'} attempt=${event.attempt} delayMs=${event.delay}`
+      )
+    }
   });
 
   const resolved = await resolvePostmanApiKeyAndTeamId(inputs, actionCore, actionExec, masker, {
+    allowApiKeyCreation: inputs.onboardingScope === 'full',
+    persistGeneratedApiKeySecret: inputs.onboardingScope === 'full',
     env: process.env
   });
   const repository = inputs.repository;
@@ -1765,5 +4640,37 @@ export async function runAction(
 
   await persistSslSecrets(inputs, actionCore, actionExec, repository);
 
-  return runRepoSync(inputs, dependencies);
+  return runRepoSync(inputs, dependencies, { branchDecision });
+}
+
+/**
+ * Observe the bundled postman-collection dynamic-variable registry from the
+ * SHIPPED bytes. Runs every generator once and reports name -> defined-ness,
+ * so the dist-artifact gate can prove the bundled Faker override (not just
+ * the installed node_modules tree) still powers all dynamic variables.
+ * Deterministic-failure surface only: no network, no credentials.
+ */
+export function observeBundledDynamicVariables(): {
+  total: number;
+  generators: number;
+  failures: string[];
+} {
+  const failures: string[] = [];
+  let generators = 0;
+  for (const [name, definition] of Object.entries(
+    dynamicVariables as Record<string, { generator?: () => unknown }>
+  )) {
+    if (typeof definition.generator !== 'function') {
+      continue;
+    }
+    generators += 1;
+    try {
+      if (definition.generator() === undefined) {
+        failures.push(`${name}: generator returned undefined`);
+      }
+    } catch (error) {
+      failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { total: Object.keys(dynamicVariables).length, generators, failures };
 }

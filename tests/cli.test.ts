@@ -1,11 +1,12 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ConsoleReporter, parseCliArgs, runCli, toDotenv } from '../src/cli.js';
-import { resolveInputs, runRepoSync } from '../src/index.js';
+import { ConsoleReporter, parseCliArgs, runCli, toDotenv, writeOptionalFileAtomic } from '../src/cli.js';
+import { decideBranchTier, resolveInputs, runRepoSync } from '../src/index.js';
 import { __resetIdentityMemo } from '../src/lib/postman/credential-identity.js';
 
 type RepoSyncResult = Awaited<ReturnType<typeof runRepoSync>>;
@@ -34,6 +35,8 @@ describe('cli', () => {
       [
         '--project-name',
         'core-payments',
+        '--working-directory',
+        'services/payments',
         '--workspace-id=ws-123',
         '--repo-url',
         'https://github.com/postman-cs/repo-sync-demo',
@@ -50,12 +53,58 @@ describe('cli', () => {
 
     expect(config.inputEnv.EXISTING_ENV).toBe('keep-me');
     expect(config.inputEnv.INPUT_PROJECT_NAME).toBe('core-payments');
+    expect(config.inputEnv.INPUT_WORKING_DIRECTORY).toBe('services/payments');
     expect(config.inputEnv.INPUT_WORKSPACE_ID).toBe('ws-123');
     expect(config.inputEnv.INPUT_REPO_URL).toBe('https://github.com/postman-cs/repo-sync-demo');
     expect(config.inputEnv.INPUT_POSTMAN_STACK).toBe('beta');
     expect(config.inputEnv.INPUT_TEAM_ID).toBe('team-001');
     expect(config.resultJsonPath).toBe('outputs/result.json');
     expect(config.dotenvPath).toBe('.env.repo-sync');
+  });
+
+  it('passes a rich environments-json value through the CLI without rewriting it', () => {
+    const value = '[{"slug":"dev","values":[{"key":"jwtToken","type":"secret"}]}]';
+    const config = parseCliArgs(['--environments-json', value], {});
+
+    expect(config.inputEnv.INPUT_ENVIRONMENTS_JSON).toBe(value);
+    expect(resolveInputs(config.inputEnv).environmentDefinitions?.dev).toEqual([
+      { key: 'jwtToken', value: '', type: 'secret', enabled: true }
+    ]);
+  });
+
+  it('resolves credentials from flags, action inputs, then plain environment variables', () => {
+    const plain = resolveInputs({
+      POSTMAN_API_KEY: 'plain-api-key',
+      POSTMAN_ACCESS_TOKEN: 'plain-access-token'
+    });
+    expect(plain.postmanApiKey).toBe('plain-api-key');
+    expect(plain.postmanAccessToken).toBe('plain-access-token');
+
+    const actionInput = resolveInputs({
+      INPUT_POSTMAN_API_KEY: 'input-api-key',
+      INPUT_POSTMAN_ACCESS_TOKEN: 'input-access-token',
+      POSTMAN_API_KEY: 'plain-api-key',
+      POSTMAN_ACCESS_TOKEN: 'plain-access-token'
+    });
+    expect(actionInput.postmanApiKey).toBe('input-api-key');
+    expect(actionInput.postmanAccessToken).toBe('input-access-token');
+
+    const cli = parseCliArgs(
+      [
+        '--postman-api-key',
+        'flag-api-key',
+        '--postman-access-token',
+        'flag-access-token'
+      ],
+      {
+        INPUT_POSTMAN_API_KEY: 'input-api-key',
+        INPUT_POSTMAN_ACCESS_TOKEN: 'input-access-token',
+        POSTMAN_API_KEY: 'plain-api-key',
+        POSTMAN_ACCESS_TOKEN: 'plain-access-token'
+      }
+    );
+    expect(resolveInputs(cli.inputEnv).postmanApiKey).toBe('flag-api-key');
+    expect(resolveInputs(cli.inputEnv).postmanAccessToken).toBe('flag-access-token');
   });
 
   it('formats dotenv output with POSTMAN_REPO_SYNC_ prefix', () => {
@@ -119,6 +168,160 @@ describe('cli', () => {
     expect(() => resolveInputs({ INPUT_POSTMAN_REGION: 'ap' })).toThrow(/Unsupported postman-region/);
     expect(() => resolveInputs({ INPUT_POSTMAN_REGION: 'eu', INPUT_POSTMAN_STACK: 'beta' })).toThrow(/postman-region=eu/);
   });
+
+  it.each([
+    ['none', 'none'],
+    ['commit-only', 'commit-only'],
+    ['commit-and-push', 'commit-and-push']
+  ] as const)('accepts repo-write-mode=%s from CLI flag and normalized INPUT', (mode, expected) => {
+    expect(parseCliArgs(['--repo-write-mode', mode], {}).inputEnv.INPUT_REPO_WRITE_MODE).toBe(mode);
+    expect(resolveInputs({ INPUT_REPO_WRITE_MODE: mode }).repoWriteMode).toBe(expected);
+  });
+
+  it('defaults absent repo-write-mode to commit-and-push', () => {
+    expect(resolveInputs({}).repoWriteMode).toBe('commit-and-push');
+  });
+
+  it('rejects unsupported present repo-write-mode values', () => {
+    expect(() => resolveInputs({ INPUT_REPO_WRITE_MODE: 'push-please' })).toThrow(
+      /Unsupported repo-write-mode "push-please".*none, commit-only, commit-and-push/
+    );
+    expect(() => resolveInputs({ 'INPUT_REPO-WRITE-MODE': 'typo' } as NodeJS.ProcessEnv)).toThrow(
+      /Unsupported repo-write-mode "typo"/
+    );
+    expect(() => resolveInputs({ INPUT_REPO_WRITE_MODE: '' })).toThrow(
+      /Unsupported repo-write-mode ""/
+    );
+  });
+
+  it('reads runner-form INPUT_REPO-WRITE-MODE when normalized form is absent', () => {
+    const inputs = resolveInputs({ 'INPUT_REPO-WRITE-MODE': 'none' } as NodeJS.ProcessEnv);
+    expect(inputs.repoWriteMode).toBe('none');
+  });
+
+  it('rejects conflicting runner-form and normalized INPUT aliases', () => {
+    expect(() =>
+      resolveInputs({
+        INPUT_REPO_WRITE_MODE: 'none',
+        'INPUT_REPO-WRITE-MODE': 'commit-and-push'
+      } as NodeJS.ProcessEnv)
+    ).toThrow(/Conflicting values for repo-write-mode/);
+  });
+
+  it('allows matching runner-form and normalized INPUT aliases', () => {
+    const inputs = resolveInputs({
+      INPUT_REPO_WRITE_MODE: 'commit-only',
+      'INPUT_REPO-WRITE-MODE': 'commit-only'
+    } as NodeJS.ProcessEnv);
+    expect(inputs.repoWriteMode).toBe('commit-only');
+  });
+
+  it('ignores an empty runner-form INPUT alias when the normalized alias has a value', () => {
+    const inputs = resolveInputs({
+      INPUT_INTEGRATION_BACKEND: 'bifrost',
+      'INPUT_INTEGRATION-BACKEND': ''
+    } as NodeJS.ProcessEnv);
+    expect(inputs.integrationBackend).toBe('bifrost');
+  });
+
+  it('ignores an empty normalized INPUT alias when the runner-form alias has a value', () => {
+    const inputs = resolveInputs({
+      INPUT_INTEGRATION_BACKEND: '',
+      'INPUT_INTEGRATION-BACKEND': 'bifrost'
+    } as NodeJS.ProcessEnv);
+    expect(inputs.integrationBackend).toBe('bifrost');
+  });
+
+  it('rejects unknown flags, missing values, and unexpected positionals', () => {
+    expect(() => parseCliArgs(['--not-a-real-flag', 'x'], {})).toThrow(/Unknown option --not-a-real-flag/);
+    expect(() => parseCliArgs(['--repo-write-mode'], {})).toThrow(/Missing value for --repo-write-mode/);
+    expect(() => parseCliArgs(['--repo-write-mode', '--project-name', 'demo'], {})).toThrow(
+      /Missing value for --repo-write-mode/
+    );
+    expect(() => parseCliArgs(['--repo-write-mode='], {})).toThrow(/Missing value for --repo-write-mode/);
+    expect(() => parseCliArgs(['positional-arg'], {})).toThrow(/Unexpected positional argument/);
+  });
+
+  it('rejects conflicting repeated CLI flags while allowing identical repeats', () => {
+    expect(() =>
+      parseCliArgs(['--repo-write-mode=none', '--repo-write-mode', 'commit-only'], {})
+    ).toThrow(/Conflicting values for --repo-write-mode/);
+    expect(
+      parseCliArgs(['--repo-write-mode=none', '--repo-write-mode', 'none'], {}).inputEnv
+        .INPUT_REPO_WRITE_MODE
+    ).toBe('none');
+  });
+
+  it('gives an explicit CLI flag precedence over both INPUT aliases', () => {
+    const config = parseCliArgs(['--repo-write-mode', 'none'], {
+      INPUT_REPO_WRITE_MODE: 'commit-and-push',
+      'INPUT_REPO-WRITE-MODE': 'commit-only'
+    } as NodeJS.ProcessEnv);
+
+    expect(resolveInputs(config.inputEnv).repoWriteMode).toBe('none');
+  });
+
+  it('rejects conflicting help and version commands', () => {
+    expect(() => parseCliArgs(['--help', '--version'], {})).toThrow(
+      /Cannot use --help and --version together/
+    );
+  });
+
+  it('lets CLI flags override env by writing the normalized INPUT key', () => {
+    const config = parseCliArgs(['--repo-write-mode', 'none'], {
+      INPUT_REPO_WRITE_MODE: 'commit-and-push'
+    });
+    expect(config.inputEnv.INPUT_REPO_WRITE_MODE).toBe('none');
+    expect(resolveInputs(config.inputEnv).repoWriteMode).toBe('none');
+  });
+});
+
+describe('runCli help and version', () => {
+  it('prints help without credentials, network, or repo sync', async () => {
+    const executeRepoSync = vi.fn();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    let stdout = '';
+
+    await runCli(['--help', '--repo-write-mode', 'commit-and-push'], {
+      env: {},
+      executeRepoSync,
+      writeStdout: (chunk) => {
+        stdout += chunk;
+      }
+    });
+
+    expect(stdout).toMatch(/Usage:\s+postman-repo-sync/i);
+    expect(executeRepoSync).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('prints version without credentials, network, or repo sync', async () => {
+    const executeRepoSync = vi.fn();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    let stdout = '';
+    const packageJson = JSON.parse(
+      await (await import('node:fs/promises')).readFile(
+        path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'),
+        'utf8'
+      )
+    ) as { version: string };
+
+    await runCli(['--version'], {
+      env: { INPUT_POSTMAN_API_KEY: 'should-not-matter' },
+      executeRepoSync,
+      writeStdout: (chunk) => {
+        stdout += chunk;
+      }
+    });
+
+    expect(stdout.trim()).toBe(packageJson.version);
+    expect(executeRepoSync).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
 });
 
 describe('runCli credential preflight seam', () => {
@@ -126,6 +329,7 @@ describe('runCli credential preflight seam', () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     __resetIdentityMemo();
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
@@ -172,6 +376,7 @@ describe('runCli credential preflight seam', () => {
   it('fails closed before repo sync when enforce sees a cross-org team mismatch', async () => {
     const fetchMock = stubIdentityFetch(111, 222);
     const executeRepoSync = vi.fn();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     await expect(
       runCli(
@@ -188,6 +393,9 @@ describe('runCli credential preflight seam', () => {
     expect(executeRepoSync).not.toHaveBeenCalled();
     const probed = fetchMock.mock.calls.map((call) => String(call[0]));
     expect(probed.some((url) => url.includes('/api/sessions/current'))).toBe(true);
+    expect(errorSpy.mock.calls.map((call) => String(call[0])).join('\n')).toMatch(
+      /\[repo-sync timing\] \{"stage":"credential preflight","ms":\d+(?:\.\d+)?,"status":"error"\}/
+    );
   });
 
   it('names both team ids in the enforce mismatch verdict', async () => {
@@ -231,6 +439,156 @@ describe('runCli credential preflight seam', () => {
     const logged = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
     expect(logged).toContain('postman: PMAK identity - ');
     expect(logged).toContain('postman: access-token session identity - ');
+    expect(logged).toMatch(/\[repo-sync timing\] \{"stage":"access-token mint","ms":\d+(?:\.\d+)?,"status":"success"\}/);
+    expect(logged).toMatch(/\[repo-sync timing\] \{"stage":"credential preflight","ms":\d+(?:\.\d+)?,"status":"success"\}/);
+    expect(logged).toMatch(/\[repo-sync timing\] \{"stage":"API-key\/team resolution","ms":\d+(?:\.\d+)?,"status":"success"\}/);
+    expect(logged).toMatch(/\[repo-sync timing\] \{"stage":"runRepoSync finalize","ms":\d+(?:\.\d+)?,"status":"success"\}/);
+  });
+
+  it('does not mint a Postman API key in spec-only CLI mode', async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/api/sessions/current')) {
+        return new Response(
+          JSON.stringify({ identity: { team: 333 }, data: { user: { id: 'u-sess' } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`unexpected fetch in spec-only CLI test: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const executeRepoSync = vi.fn(async () => fullRepoSyncOutputs());
+
+    await withTempCwd(async () => {
+      await runCli(
+        [
+          '--project-name', 'spec-only',
+          '--postman-access-token', 'tok-only',
+          '--team-id', '333',
+          '--org-mode', 'true',
+          '--onboarding-scope', 'spec-only',
+          '--credential-preflight', 'warn',
+          '--repo-write-mode', 'none'
+        ],
+        { env: {}, executeRepoSync, writeStdout: () => undefined }
+      );
+    });
+
+    expect(executeRepoSync).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
+      'https://iapub.postman.co/api/sessions/current'
+    ]);
+  });
+
+  it.each([
+    {
+      name: 'preview',
+      branch: 'feature/cli-preview',
+      ambientBranch: 'main',
+      flags: ['--branch-strategy', 'preview', '--canonical-branch', 'main'],
+      tier: 'preview',
+      ambientTier: 'canonical'
+    },
+    {
+      name: 'channel',
+      branch: 'develop',
+      ambientBranch: 'feature/ambient-preview',
+      flags: [
+        '--branch-strategy', 'preview',
+        '--canonical-branch', 'main',
+        '--channels', 'develop=DEV'
+      ],
+      tier: 'channel',
+      ambientTier: 'preview'
+    },
+    {
+      name: 'canonical',
+      branch: 'main',
+      ambientBranch: 'feature/ambient-preview',
+      flags: ['--branch-strategy', 'preview', '--canonical-branch', 'main'],
+      tier: 'canonical',
+      ambientTier: 'preview'
+    }
+  ])('passes the flag-derived $name decision through execution without ambient drift', async ({
+    branch,
+    ambientBranch,
+    flags,
+    tier,
+    ambientTier
+  }) => {
+    stubIdentityFetch(333, 333);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.stubEnv('GITHUB_ACTIONS', 'true');
+    vi.stubEnv('GITHUB_REF', `refs/heads/${ambientBranch}`);
+    vi.stubEnv('GITHUB_REF_NAME', ambientBranch);
+    vi.stubEnv('GITHUB_HEAD_REF', '');
+    vi.stubEnv('POSTMAN_BRANCH_DECISION', '');
+
+    const env: NodeJS.ProcessEnv = {
+      GITHUB_ACTIONS: 'true',
+      GITHUB_REF: `refs/heads/${branch}`,
+      GITHUB_REF_NAME: branch
+    };
+    const args = [
+      '--project-name', 'branch-decision-handoff',
+      '--postman-api-key', 'pmak-ok',
+      '--postman-access-token', 'tok-ok',
+      '--credential-preflight', 'warn',
+      '--org-mode', 'true',
+      '--repo-write-mode', 'none',
+      ...flags
+    ];
+    const config = parseCliArgs(args, env);
+    const expected = decideBranchTier(resolveInputs(config.inputEnv), config.inputEnv);
+    let received: Parameters<typeof runRepoSync>[2];
+    const executeRepoSync: typeof runRepoSync = async (inputs, _dependencies, executionContext) => {
+      received = executionContext;
+      expect(decideBranchTier(inputs).tier).toBe(ambientTier);
+      return fullRepoSyncOutputs();
+    };
+
+    await withTempCwd(async () => {
+      await runCli(args, { env, executeRepoSync, writeStdout: () => undefined });
+    });
+
+    expect(expected.tier).toBe(tier);
+    expect(received?.branchDecision).toEqual(expected);
+    expect(received?.branchDecision?.tier).not.toBe(ambientTier);
+  });
+
+  it('persists partial ownership outputs when a later repo-sync step fails', async () => {
+    stubIdentityFetch(333, 333);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    await withTempCwd(async () => {
+      const executeRepoSync: typeof runRepoSync = async (_inputs, dependencies) => {
+        dependencies.core.setOutput('mock-url', 'https://owned.mock.pstmn.io');
+        dependencies.core.setOutput('monitor-id', 'owned-monitor');
+        throw new Error('late finalize failure');
+      };
+
+      await expect(
+        runCli(
+          [
+            '--project-name', 'partial-ownership',
+            '--postman-api-key', 'pmak-ok',
+            '--postman-access-token', 'tok-ok',
+            '--credential-preflight', 'warn',
+            '--result-json', 'partial-result.json'
+          ],
+          { env: {}, executeRepoSync, writeStdout: () => undefined }
+        )
+      ).rejects.toThrow('late finalize failure');
+
+      const receipt = JSON.parse(
+        await (await import('node:fs/promises')).readFile('partial-result.json', 'utf8')
+      ) as Record<string, unknown>;
+      expect(receipt).toMatchObject({
+        'mock-url': 'https://owned.mock.pstmn.io',
+        'monitor-id': 'owned-monitor'
+      });
+    });
   });
 
   it('rejects credential-preflight=off instead of skipping identity checks', async () => {
@@ -251,5 +609,175 @@ describe('runCli credential preflight seam', () => {
     ).rejects.toThrow(/Unsupported credential-preflight/);
 
     expect(executeRepoSync).not.toHaveBeenCalled();
+  });
+});
+
+describe('CLI partial result output containment', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    __resetIdentityMemo();
+    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  async function withTempCwd<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+    const dir = await mkdtemp(path.join(tmpdir(), 'pm-repo-sync-output-'));
+    tempDirs.push(dir);
+    const previous = process.cwd();
+    process.chdir(dir);
+    try { return await fn(dir); } finally { process.chdir(previous); }
+  }
+
+  function baseArgs(resultJson: string): string[] {
+    return [
+      '--project-name', 'result-boundary',
+      '--postman-api-key', 'pmak-ok',
+      '--postman-access-token', 'tok-ok',
+      '--credential-preflight', 'warn',
+      '--repo-write-mode', 'commit-only',
+      '--result-json', resultJson
+    ];
+  }
+
+  function stubMatchingIdentity(): void {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/me')) {
+        return new Response(JSON.stringify({ user: { id: 'u-pmak', teamId: 333 } }), { status: 200 });
+      }
+      if (url.includes('/api/sessions/current')) {
+        return new Response(JSON.stringify({ identity: { team: 333 }, data: { user: { id: 'u-sess' } } }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }));
+  }
+
+  it('rejects a result nested under the artifact root before execution and writes no file', async () => {
+    await withTempCwd(async (dir) => {
+      const executeRepoSync = vi.fn(async () => fullRepoSyncOutputs());
+      await expect(runCli(baseArgs('postman/results/result.json'), {
+        env: {}, executeRepoSync, writeStdout: () => undefined
+      })).rejects.toThrow(/must not overlap a generated or staged repository path/);
+      expect(executeRepoSync).not.toHaveBeenCalled();
+      await expect(readFile(path.join(dir, 'postman/results/result.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  });
+
+  it('rejects overlapping result-json even when repo-write-mode is none', async () => {
+    await withTempCwd(async (dir) => {
+      const executeRepoSync = vi.fn(async () => fullRepoSyncOutputs());
+      await expect(
+        runCli(
+          [
+            '--project-name',
+            'result-boundary',
+            '--postman-api-key',
+            'pmak-ok',
+            '--postman-access-token',
+            'tok-ok',
+            '--credential-preflight',
+            'warn',
+            '--repo-write-mode',
+            'none',
+            '--result-json',
+            'postman/results/result.json'
+          ],
+          { env: {}, executeRepoSync, writeStdout: () => undefined }
+        )
+      ).rejects.toThrow(/must not overlap a generated or staged repository path/);
+      expect(executeRepoSync).not.toHaveBeenCalled();
+      await expect(
+        readFile(path.join(dir, 'postman/results/result.json'), 'utf8')
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  });
+
+  it('rejects a symlink alias into the staged artifact root', async () => {
+    await withTempCwd(async (dir) => {
+      await mkdir(path.join(dir, 'postman'), { recursive: true });
+      await symlink(path.join(dir, 'postman'), path.join(dir, 'artifact-alias'));
+      const executeRepoSync = vi.fn(async () => fullRepoSyncOutputs());
+      await expect(runCli(baseArgs('artifact-alias/result.json'), {
+        env: {}, executeRepoSync, writeStdout: () => undefined
+      })).rejects.toThrow(/must not overlap a generated or staged repository path/);
+      expect(executeRepoSync).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    '.postman/result.json',
+    '.github/workflows/ci.yml',
+    '.github/workflows/postman-preview-gc.yml'
+  ])('rejects generated or staged result path %s', async (resultJson) => {
+    await withTempCwd(async () => {
+      const executeRepoSync = vi.fn(async () => fullRepoSyncOutputs());
+      await expect(runCli(baseArgs(resultJson), {
+        env: {}, executeRepoSync, writeStdout: () => undefined
+      })).rejects.toThrow(/must not overlap a generated or staged repository path/);
+      expect(executeRepoSync).not.toHaveBeenCalled();
+    });
+  });
+
+  it('allows a path-component sibling beside the artifact root', async () => {
+    stubMatchingIdentity();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await withTempCwd(async (dir) => {
+      const executeRepoSync = vi.fn(async () => fullRepoSyncOutputs());
+      await runCli(baseArgs('postman-results/result.json'), {
+        env: {}, executeRepoSync, writeStdout: () => undefined
+      });
+      expect(executeRepoSync).toHaveBeenCalledTimes(1);
+      await expect(readFile(path.join(dir, 'postman-results/result.json'), 'utf8')).resolves.toContain('repo-sync-summary-json');
+    });
+  });
+
+  it('rejects a parent-directory symlink before writing partial output', async () => {
+    await withTempCwd(async (dir) => {
+      const outside = await mkdtemp(path.join(tmpdir(), 'pm-repo-sync-outside-'));
+      tempDirs.push(outside);
+      await symlink(outside, path.join(dir, 'escape'));
+      expect(() => writeOptionalFileAtomic('escape/result.json', '{}')).toThrow(/stay within workspace/);
+      await expect(readFile(path.join(outside, 'result.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  });
+
+  it('rejects a preexisting outside result-file symlink without changing its target', async () => {
+    await withTempCwd(async (dir) => {
+      const outside = await mkdtemp(path.join(tmpdir(), 'pm-repo-sync-outside-'));
+      tempDirs.push(outside);
+      const target = path.join(outside, 'target.json');
+      await writeFile(target, 'unchanged', 'utf8');
+      await symlink(target, path.join(dir, 'result.json'));
+      expect(() => writeOptionalFileAtomic('result.json', 'overwritten')).toThrow(/stay within workspace/);
+      await expect(readFile(target, 'utf8')).resolves.toBe('unchanged');
+    });
+  });
+
+  it('does not follow the former predictable temporary-file symlink', async () => {
+    await withTempCwd(async (dir) => {
+      const outside = await mkdtemp(path.join(tmpdir(), 'pm-repo-sync-outside-'));
+      tempDirs.push(outside);
+      const target = path.join(outside, 'target.json');
+      await writeFile(target, 'unchanged', 'utf8');
+      await symlink(target, path.join(dir, `.result.json.${process.pid}.tmp`));
+
+      writeOptionalFileAtomic('result.json', '{"mock-url":"owned"}');
+
+      await expect(readFile(target, 'utf8')).resolves.toBe('unchanged');
+      await expect(readFile(path.join(dir, 'result.json'), 'utf8')).resolves.toBe(
+        '{"mock-url":"owned"}'
+      );
+    });
+  });
+
+  it('leaves normal in-workspace partial output atomic and readable after a later failure', async () => {
+    await withTempCwd(async (dir) => {
+      await mkdir(path.join(dir, 'results'), { recursive: true });
+      writeOptionalFileAtomic('results/result.json', '{"mock-url":"partial"}');
+      await expect(readFile(path.join(dir, 'results/result.json'), 'utf8')).resolves.toBe('{"mock-url":"partial"}');
+      expect(() => writeOptionalFileAtomic('../outside.json', 'escape')).toThrow(/stay within workspace/);
+      await expect(readFile(path.join(dir, 'results/result.json'), 'utf8')).resolves.toBe('{"mock-url":"partial"}');
+    });
   });
 });

@@ -5,14 +5,20 @@ branding:
   icon: refresh-cw
   color: orange
 inputs:
-
-  generate-ci-workflow:
-    description: Whether to generate the CI workflow file
+  working-directory:
+    description: Repository-root-relative directory used for all local inputs and generated artifacts.
     required: false
-    default: "true"
+    default: ''
+  generate-ci-workflow:
+    description: Whether to generate the CI workflow file. Defaults to true at the repository root and false when working-directory is set.
+    required: false
   ci-workflow-path:
     description: Path to write the generated CI workflow file. Defaults to azure-pipelines.yml for Azure DevOps, .github/workflows/ci.yml otherwise.
     required: false
+  ci-runner-os:
+    description: Runner operating system for the generated CI workflow. Use windows for native PowerShell Azure DevOps CI.
+    required: false
+    default: linux
   project-name:
     description: Service project name used for environment, mock, and monitor naming.
     required: true
@@ -32,6 +38,14 @@ inputs:
   contract-collection-id:
     description: Contract collection ID used for exported artifacts.
     required: false
+  onboarding-scope:
+    description: Onboarding scope. Use full for the complete pipeline or spec-only for repository linking and workspace/spec state only.
+    required: false
+    default: full
+  prebuilt-collections-json:
+    description: Optional digest-bound JSON manifest of unique baseline, smoke, or contract roles with confined repo-relative path, SHA-256 artifact digest of the on-disk v3 collection tree (sorted relative-path + NUL + bytes + NUL), and canonical cloud ID. The optional payloadDigest field is the semantic v2 payload digest carried for provenance (format-validated only, not the reuse gate). Exact role, path, cloudId, and artifactDigest matches reuse the on-disk tree without a cloud snapshot read.
+    required: false
+    default: ''
   collection-sync-mode:
     description: Collection sync lifecycle mode (refresh or version).
     required: false
@@ -49,12 +63,20 @@ inputs:
   mock-url:
     description: Existing mock server URL. When set, the action validates and reuses this mock instead of creating a new one.
     required: false
+  mock-visibility:
+    description: Required mock access policy. Public is anonymous; private requires a runtime x-api-key supplied by the caller and is never persisted by repo-sync.
+    required: false
+    default: private
+  mock-environment-enabled:
+    description: Create or update a dedicated manual-validation environment whose baseUrl is the validated mock URL. This environment is excluded from runtime CI selection and never contains a mock credential.
+    required: false
+    default: "false"
   monitor-cron:
     description: Cron expression for monitor scheduling (e.g. '0 */6 * * *'). When empty, the monitor is created disabled and triggered to run once per workflow invocation (and once on every subsequent run).
     required: false
     default: ""
   environments-json:
-    description: JSON array of environment slugs to create or update.
+    description: JSON array of environment slugs or full definitions ({slug, values}) to create or replace. Secret-typed values must be empty runtime slots.
     required: false
     default: '["prod"]'
   git-provider:
@@ -64,7 +86,7 @@ inputs:
     description: Azure DevOps personal access token or system token used to push commits in Azure Pipelines. Defaults to SYSTEM_ACCESSTOKEN when available.
     required: false
   repo-url:
-    description: 'Explicit repository URL (GitHub, GitLab, or Azure DevOps). Defaults to the URL inferred from runner environment when omitted.'
+    description: 'Explicit repository URL (GitHub, GitLab, or Azure DevOps). Defaults to the URL inferred from runner environment when omitted. For commit-and-push it must identify the checked-out origin.'
     required: false
   integration-backend:
     description: Advanced/internal. Integration backend for managed workspace linking and environment sync; leave unset to use the default.
@@ -118,10 +140,28 @@ inputs:
     description: Postman team ID resolved by postman-resolve-service-token-action. Primary team scope for all downstream actions; included as x-entity-team-id in org-mode Bifrost calls. Falls back to POSTMAN_TEAM_ID when omitted. Set explicitly for org-mode teams.
     required: false
     default: ""
+  secrets-resolver:
+    description: 'Cloud secret store the generated environments seed credential slots for: none (default, no secret-store variables are added), aws (AWS Secrets Manager), azure (Azure Key Vault), or gcp (Google Secret Manager). Must match the secrets-resolver value passed to the bootstrap and smoke-flow actions.'
+    required: false
+    default: "none"
   credential-preflight:
-    description: "Credential identity preflight policy. warn (default) logs a note and continues when postman-api-key and postman-access-token resolve to different parent orgs; enforce fails the run on that condition before any workspace is created. Both modes warn when postman-access-token is not a service-account token."
+    description: 'Credential identity preflight policy. warn (default) logs a note and continues when postman-api-key and postman-access-token resolve to different parent orgs; enforce fails the run on that condition before any workspace is created. Both modes warn when postman-access-token is not a service-account token.'
     required: false
     default: warn
+  branch-strategy:
+    description: "Branch-aware sync strategy. legacy (default) keeps branch-blind behavior for non-fork runs; fork PRs are always gated. publish-gate restricts canonical writes to the canonical branch and skips repo-sync on other branches; preview additionally maintains suffixed per-branch preview asset sets."
+    required: false
+    default: legacy
+  canonical-branch:
+    description: Explicit canonical branch (the sole writer of canonical assets and tracked state). Defaults to the provider-resolved default branch; required on providers without a default-branch variable (Bitbucket, Azure DevOps) when branch-strategy is not legacy.
+    required: false
+  channels:
+    description: 'Comma-separated channel map for long-lived promotion branches, e.g. "develop=DEV, staging=STAGE, release/*=RC". Channel branches maintain prefix-named parallel asset sets and never mutate canonical assets.'
+    required: false
+  preview-ttl:
+    description: Sliding TTL in days for preview asset sets (refreshed on every successful preview sync; the retention contract of last resort when no provider credential is available for branch-existence checks).
+    required: false
+    default: '30'
   github-token:
     description: GitHub token used for repo variable persistence and commits.
     required: false
@@ -150,6 +190,10 @@ inputs:
   spec-id:
     description: Spec Hub UID emitted by bootstrap's spec-id output. When set, it is persisted into .postman/resources.yaml cloudResources so later runs and the generated CI workflow can resolve the spec without re-discovery.
     required: false
+  spec-content-changed:
+    description: Whether bootstrap changed canonical spec content. Native Spec Hub tag publication is skipped on no-op syncs.
+    required: false
+    default: 'true'
   spec-path:
     description: Optional repo-root-relative path to the local OpenAPI file. Recorded in .postman/resources.yaml and .postman/workflows.yaml metadata so the committed artifacts point back at the spec source in this repository; the file itself is not uploaded by this action.
     required: false
@@ -174,12 +218,28 @@ outputs:
     description: JSON map of environment slug to Postman environment uid.
   mock-url:
     description: Created or reused mock server URL.
+  mock-visibility:
+    description: "Authoritatively observed mock visibility: public or private."
+  mock-auth-required:
+    description: Whether the collection runner must supply postmanPrivateMockApiKey at runtime.
+  mock-environment-uid:
+    description: Dedicated manual-validation environment UID when mock-environment-enabled succeeds.
+  mock-environment-status:
+    description: Whether the optional manual-validation mock environment succeeded, was skipped, or failed.
   monitor-id:
     description: Created or reused smoke monitor ID.
   repo-sync-summary-json:
     description: JSON summary of repo materialization and workspace sync outputs.
   commit-sha:
     description: Commit SHA produced by repo-write-mode, if any.
+  sync-status:
+    description: "Branch-aware sync status: synced, skipped-branch-gate, or empty under a non-fork branch-strategy legacy run."
+  branch-decision:
+    description: Serialized BranchDecision JSON for downstream actions (also exported as POSTMAN_BRANCH_DECISION).
+  spec-version-tag:
+    description: Native Spec Hub version tag created after successful canonical repo-sync finalization.
+  spec-version-url:
+    description: Read-only URL for the tagged Spec Hub snapshot.
 runs:
   using: node24
   main: dist/action.cjs

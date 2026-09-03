@@ -1,0 +1,20 @@
+{
+  "entry": "dist/action.cjs",
+  "env": {
+    "POSTMAN_BRANCH_DECISION": "{\"tier\":\"gated\",\"strategy\":\"publish-gate\",\"identity\":{\"provider\":\"github\",\"rawRef\":\"refs/tags/v1.0.0\",\"refKind\":\"tag\",\"isPrContext\":false,\"isForkPr\":false},\"canonicalBranch\":\"main\",\"reason\":\"ref kind tag: never canonical/preview-eligible; no-op with annotation\"}",
+    "INPUT_PROJECT-NAME": "verify-dist-boot"
+  },
+  "exitCode": 0,
+  "outputIncludes": [
+    "gated run",
+    "repo-sync skipped"
+  ],
+  "githubOutputIncludes": [
+    "sync-status",
+    "skipped-branch-gate"
+  ],
+  "dynamicVariableRegistry": {
+    "export": "observeBundledDynamicVariables",
+    "expectedGeneratorCount": 118
+  }
+}

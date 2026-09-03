@@ -2,7 +2,8 @@
  * Live WRITE probe for gateway mock + monitor services against the same path
  * e2e uses: mint access token → disposable workspace → spec upload → gateway
  * collection generation → sync env import → PostmanGatewayAssetsClient
- * createMock/createMonitor (public uid in, model id on the wire) → teardown.
+ * createMock/createMonitor + private-mock root auth (public uid in, model id on
+ * the wire only where required) → teardown.
  *
  * Unlike the old probe, this does NOT bind to pre-existing workspace/collection
  * list entries — it creates a fresh spec-generated collection so ACS permission
@@ -11,13 +12,20 @@
  * Sandbox-only (team 10490519, wipeable). Run:
  *   set -a && source ../../.env && set +a
  *   POSTMAN_API_KEY="$POSTMAN_E2E_API_KEY_NON_ORG_MODE" \
- *     node --experimental-strip-types scripts/live-write-probe.ts
+ *     npx --yes tsx scripts/live-write-probe.ts
  */
 import { AccessTokenProvider } from '../src/lib/postman/token-provider.js';
-import { AccessTokenGatewayClient } from '../src/lib/postman/gateway-client.js';
-import { PostmanGatewayAssetsClient } from '../src/lib/postman/postman-gateway-assets-client.js';
+import { AccessTokenGatewayClient, HttpError } from '@postman-cs/automation-core';
+import {
+  PostmanGatewayAssetsClient,
+  requirePublicMock
+} from '../src/lib/postman/postman-gateway-assets-client.js';
 import { POSTMAN_ENDPOINT_PROFILES } from '../src/lib/postman/base-urls.js';
-import { HttpError } from '../src/lib/http-error.js';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { resolveInputs, runRepoSync } from '../src/index.js';
 
 const API = POSTMAN_ENDPOINT_PROFILES.prod.apiBaseUrl;
 
@@ -26,6 +34,38 @@ type JsonRecord = Record<string, unknown>;
 function snippet(value: unknown): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
   return String(text ?? '').slice(0, 240).replace(/\s+/g, ' ');
+}
+
+function recordShape(value: unknown): string {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return typeof value;
+  const record = value as JsonRecord;
+  const fields = Object.keys(record).sort();
+  const visibility = ([
+    ['private', record.private],
+    ['isPublic', record.isPublic],
+    ['visibility', record.visibility],
+    ['active', record.active],
+    ['published', record.published]
+  ] as Array<[string, unknown]>)
+    .filter(([, field]) => field !== undefined)
+    .map(([key, field]) => `${String(key)}=${JSON.stringify(field)}`)
+    .join(',');
+  const config = record.config && typeof record.config === 'object' && !Array.isArray(record.config)
+    ? Object.entries(record.config as JsonRecord)
+        .filter(([, field]) => ['boolean', 'number', 'string'].includes(typeof field))
+        .map(([key, field]) => `${key}=${JSON.stringify(field)}`)
+        .join(',')
+    : '';
+  return `keys=${fields.join(',')}${visibility ? ` scalars=${visibility}` : ''}${config ? ` config=${config}` : ''}`;
+}
+
+function mockRecords(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== 'object') return [];
+  const record = value as JsonRecord;
+  if (Array.isArray(record.data)) return record.data;
+  if (Array.isArray(record.mocks)) return record.mocks;
+  return [record.data ?? record.mock ?? record];
 }
 
 /** Public uid (6 hyphen groups) → bare model id (5 groups); mirrors PostmanGatewayAssetsClient. */
@@ -111,6 +151,8 @@ async function main(): Promise<void> {
   let workspaceId: string;
   let publicCollectionUid: string;
   let mockUid = '';
+  let privateMockUid: string | undefined;
+  let mockEnvironmentUid = '';
   let monitorUid = '';
   const createdWorkspaces = new Set<string>();
   let failed = false;
@@ -288,12 +330,14 @@ async function main(): Promise<void> {
     }
 
     console.log('\n== mock: PostmanGatewayAssetsClient (production path) ==');
+    const publicMockName = `probe-mock-${stamp}`;
     try {
       const mock = await assets.createMock(
         workspaceId,
-        `probe-mock-${stamp}`,
+        publicMockName,
         publicCollectionUid,
-        envUid
+        envUid,
+        'public'
       );
       mockUid = mock.uid;
       console.log(`  [ok] createMock uid=${mock.uid} url=${mock.url}`);
@@ -301,13 +345,184 @@ async function main(): Promise<void> {
       fail('createMock', error instanceof Error ? error.message : String(error));
     }
 
+    const privateMockName = `probe-private-mock-${stamp}`;
+    const privateCreate = await gwRaw(gateway, 'mock', 'post', `/mocks?workspace=${workspaceId}`, {
+      name: privateMockName,
+      collection: publicCollectionUid,
+      environment: envUid,
+      private: true
+    });
+    const privateRecord = privateCreate.json?.data ?? privateCreate.json;
+    privateMockUid = String((privateRecord as JsonRecord | null)?.id ?? '').trim();
+    console.log(`  [${privateCreate.status}] private mock create :: ${recordShape(privateRecord)}`);
+
+    console.log('\n== private mock: collection-root runtime auth (production path) ==');
+    try {
+      const configured = await assets.configurePrivateMockRuntimeAuth(publicCollectionUid);
+      const repeated = await assets.configurePrivateMockRuntimeAuth(publicCollectionUid);
+      console.log(`  [ok] root auth configured=${configured} repeated=${repeated}`);
+      if (configured !== 1 || repeated !== 0) {
+        fail(
+          'private mock root auth',
+          `expected first configure=1 and repeat=0, got ${configured} and ${repeated}`
+        );
+      }
+    } catch (error) {
+      fail('private mock root auth', error instanceof Error ? error.message : String(error));
+    }
+
+    const rawMockList = await gwRaw(gateway, 'mock', 'get', `/mocks?workspace=${workspaceId}`);
+    console.log(`  [${rawMockList.status}] raw mock list envelope :: ${recordShape(rawMockList.json)}`);
+    for (const [index, record] of mockRecords(rawMockList.json).entries()) {
+      console.log(`  [shape] mock list record ${index + 1} :: ${recordShape(record)}`);
+    }
+    for (const [label, uid] of [['public', mockUid], ['private', privateMockUid]] as const) {
+      if (!uid) continue;
+      const get = await gwRaw(gateway, 'mock', 'get', `/mocks/${uid}`);
+      console.log(`  [${get.status}] ${label} mock get envelope :: ${recordShape(get.json)}`);
+      for (const record of mockRecords(get.json)) {
+        console.log(`  [shape] ${label} mock get record :: ${recordShape(record)}`);
+      }
+    }
+
     const mocks = await assets.listMocks();
     console.log(`  [ok] listMocks count=${mocks.length}`);
-    const foundMock = await assets.findMockByCollection(publicCollectionUid);
+    const foundMock = await assets.findMockByCollection(publicCollectionUid, envUid, publicMockName);
     if (!foundMock?.uid) {
       fail('findMockByCollection', 'did not rediscover mock by public uid');
     } else {
       console.log(`  [ok] findMockByCollection uid=${foundMock.uid}`);
+    }
+    const foundPrivateMock = await assets.findMockByCollection(
+      publicCollectionUid,
+      envUid,
+      privateMockName
+    );
+    try {
+      if (foundPrivateMock) requirePublicMock(foundPrivateMock);
+      fail('private mock policy', 'private mock was accepted as public');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes('MOCK_NOT_PUBLIC')) {
+        fail('private mock policy', message);
+      } else {
+        console.log('  [ok] private mock rejected with MOCK_NOT_PUBLIC');
+      }
+    }
+
+    if (mockUid && privateMockUid) {
+      const runtimeApiKey = process.env.POSTMAN_API_KEY;
+      const runtimeAccessToken = provider.current();
+      const [publicCall, privateCall, privateApiKeyCall, privateAccessTokenCall] = await Promise.all([
+        fetch(`https://${mockUid}.mock.pstmn.io`).catch(() => null),
+        fetch(`https://${privateMockUid}.mock.pstmn.io`).catch(() => null),
+        runtimeApiKey
+          ? fetch(`https://${privateMockUid}.mock.pstmn.io`, {
+              headers: { 'x-api-key': runtimeApiKey }
+            }).catch(() => null)
+          : null,
+        runtimeAccessToken
+          ? fetch(`https://${privateMockUid}.mock.pstmn.io`, {
+              headers: { 'x-access-token': runtimeAccessToken }
+            }).catch(() => null)
+          : null
+      ]);
+      console.log(`  [anonymous] public mock status=${publicCall?.status ?? 'transport-error'}`);
+      console.log(`  [anonymous] private mock status=${privateCall?.status ?? 'transport-error'}`);
+      console.log(`  [x-api-key] private mock status=${privateApiKeyCall?.status ?? 'not-configured'}`);
+      console.log(`  [x-access-token] private mock status=${privateAccessTokenCall?.status ?? 'not-configured'}`);
+      if (publicCall && [401, 403].includes(publicCall.status)) {
+        fail('public mock anonymous call', `unexpected status ${publicCall.status}`);
+      }
+      if (privateCall && ![401, 403, 404].includes(privateCall.status)) {
+        fail('private mock anonymous call', `unexpected status ${privateCall.status}`);
+      }
+      if (privateApiKeyCall && [401, 403].includes(privateApiKeyCall.status)) {
+        fail('private mock x-api-key call', `unexpected auth status ${privateApiKeyCall.status}`);
+      }
+      if (privateAccessTokenCall && ![401, 403].includes(privateAccessTokenCall.status)) {
+        fail('private mock service x-access-token call', `unexpected status ${privateAccessTokenCall.status}`);
+      }
+    }
+
+    console.log('\n== repo-sync manual-validation environment (production orchestration) ==');
+    if (mockUid) {
+      const originalCwd = process.cwd();
+      const runDir = mkdtempSync(join(tmpdir(), 'repo-sync-mock-environment-'));
+      try {
+        process.chdir(runDir);
+        const inputs = resolveInputs({
+          INPUT_PROJECT_NAME: 'Write Probe',
+          INPUT_WORKSPACE_ID: workspaceId,
+          INPUT_BASELINE_COLLECTION_ID: publicCollectionUid,
+          INPUT_ENVIRONMENTS_JSON: '["prod"]',
+          INPUT_ENVIRONMENT_UIDS_JSON: JSON.stringify({ prod: envUid }),
+          INPUT_ENV_RUNTIME_URLS_JSON: '{"prod":"https://example.com"}',
+          INPUT_MOCK_URL: `https://${mockUid}.mock.pstmn.io`,
+          INPUT_MOCK_ENVIRONMENT_ENABLED: 'true',
+          INPUT_MONITOR_TYPE: 'cli',
+          INPUT_REPO_WRITE_MODE: 'none',
+          INPUT_GENERATE_CI_WORKFLOW: 'false',
+          INPUT_WORKSPACE_LINK_ENABLED: 'false',
+          INPUT_ENVIRONMENT_SYNC_ENABLED: 'false',
+          INPUT_POSTMAN_ACCESS_TOKEN: provider.current()
+        });
+        const core = { info: () => undefined, warning: console.warn, setOutput: () => undefined };
+        const first = await runRepoSync(inputs, { core, postman: assets });
+        mockEnvironmentUid = first['mock-environment-uid'];
+        const runtimeUids = JSON.parse(first['environment-uids-json']) as Record<string, string>;
+        const resources = readFileSync('.postman/resources.yaml', 'utf8');
+        const artifactExists = existsSync('postman/mocks/manual-validation.postman_environment.json');
+        if (!mockEnvironmentUid || runtimeUids.prod !== envUid || Object.keys(runtimeUids).length !== 1) {
+          fail('mock environment output', JSON.stringify({ mockEnvironmentUid, runtimeUids }));
+        } else if (resources.includes(mockEnvironmentUid) || !artifactExists) {
+          fail('mock environment isolation', `stateContainsUid=${resources.includes(mockEnvironmentUid)} artifactExists=${artifactExists}`);
+        } else {
+          console.log(`  [ok] mock environment uid emitted outside runtime map; artifact=${artifactExists}`);
+        }
+        const second = await runRepoSync(inputs, { core, postman: assets });
+        if (second['mock-environment-uid'] !== mockEnvironmentUid) {
+          fail('mock environment idempotency', 'second run returned a different environment uid');
+        } else {
+          console.log('  [ok] second run reused the same mock environment uid');
+        }
+        if (privateMockUid) {
+          const privateInputs = resolveInputs({
+            INPUT_PROJECT_NAME: 'Write Probe',
+            INPUT_WORKSPACE_ID: workspaceId,
+            INPUT_BASELINE_COLLECTION_ID: publicCollectionUid,
+            INPUT_SMOKE_COLLECTION_ID: publicCollectionUid,
+            INPUT_CONTRACT_COLLECTION_ID: publicCollectionUid,
+            INPUT_ENVIRONMENTS_JSON: '["prod"]',
+            INPUT_ENVIRONMENT_UIDS_JSON: JSON.stringify({ prod: envUid }),
+            INPUT_ENV_RUNTIME_URLS_JSON: '{"prod":"https://example.com"}',
+            INPUT_MOCK_URL: `https://${privateMockUid}.mock.pstmn.io`,
+            INPUT_MOCK_VISIBILITY: 'private',
+            INPUT_MOCK_ENVIRONMENT_ENABLED: 'true',
+            INPUT_MONITOR_TYPE: 'cli',
+            INPUT_REPO_WRITE_MODE: 'none',
+            INPUT_GENERATE_CI_WORKFLOW: 'false',
+            INPUT_WORKSPACE_LINK_ENABLED: 'false',
+            INPUT_ENVIRONMENT_SYNC_ENABLED: 'false',
+            INPUT_POSTMAN_ACCESS_TOKEN: provider.current()
+          });
+          const privateRun = await runRepoSync(privateInputs, { core, postman: assets });
+          if (
+            privateRun['mock-visibility'] !== 'private' ||
+            privateRun['mock-auth-required'] !== 'true'
+          ) {
+            fail('private mock orchestration outputs', JSON.stringify({
+              visibility: privateRun['mock-visibility'],
+              authRequired: privateRun['mock-auth-required']
+            }));
+          } else {
+            console.log('  [ok] private mock accepted with runtime auth required');
+          }
+        }
+      } finally {
+        process.chdir(originalCwd);
+        rmSync(runDir, { recursive: true, force: true });
+      }
     }
 
     console.log('\n== monitor: PostmanGatewayAssetsClient (production path) ==');
@@ -326,7 +541,11 @@ async function main(): Promise<void> {
 
     const monitors = await assets.listMonitors();
     console.log(`  [ok] listMonitors count=${monitors.length}`);
-    const foundMonitor = await assets.findMonitorByCollection(publicCollectionUid);
+    const foundMonitor = await assets.findMonitorByCollection(
+      publicCollectionUid,
+      envUid,
+      `probe-mon-${stamp}`
+    );
     if (!foundMonitor?.uid) {
       fail('findMonitorByCollection', 'did not rediscover monitor by public uid');
     } else {
@@ -346,6 +565,14 @@ async function main(): Promise<void> {
     if (mockUid) {
       const del = await gwRaw(gateway, 'mock', 'delete', `/mocks/${mockUid}`);
       console.log(`  [${del.status}] DELETE mock ${mockUid}`);
+    }
+    if (privateMockUid) {
+      const del = await gwRaw(gateway, 'mock', 'delete', `/mocks/${privateMockUid}`);
+      console.log(`  [${del.status}] DELETE private mock ${privateMockUid}`);
+    }
+    if (mockEnvironmentUid) {
+      await assets.deleteEnvironment(mockEnvironmentUid);
+      console.log(`  [ok] DELETE mock environment ${mockEnvironmentUid}`);
     }
     if (monitorUid) {
       const del = await gwRaw(gateway, 'monitorsV2', 'delete', `/monitors/${monitorUid}`);
