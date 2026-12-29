@@ -103,19 +103,19 @@ export HTTPS_PROXY="http://proxy.example:8080"
 
 Do not put `--use-env-proxy` in `NODE_OPTIONS`: the SEA deliberately ignores `NODE_OPTIONS` so ambient Node flags cannot change its runtime. `NODE_USE_ENV_PROXY=1` is the supported switch for the binary.
 
-On agents that enforce an outbound allowlist, allow **all** of the following (prod defaults). The region only changes the API host; the Bifrost, iapub, and fallback hosts are the same for US and EU:
+On agents that enforce an outbound allowlist, allow **all** of the following for your region (prod defaults):
 
 | Host | Purpose |
 | --- | --- |
 | `api.getpostman.com` (US) / `api.eu.postman.com` (EU) | Public API — token minting, `GET /me` preflight |
-| `bifrost-premium-https-v4.gw.postman.com` | Bifrost proxy — the access-token asset gateway (environments, collections, mocks, monitors) plus linking and system-env association |
-| `iapub.postman.co` | Session identity / team scope (`/api/sessions/current`) |
-| `go.postman.co` | Cold serial fallback for the Bifrost proxy (`/_api`) |
+| `bifrost-premium-https-v4.gw.postman.com` (US) / `bifrost-premium-https.gw.eu.postman.com` (EU) | Bifrost proxy — the access-token asset gateway (environments, collections, mocks, monitors) plus linking and system-env association |
+| `iapub.postman.co` (US) / `iapub.eu.postman.co` (EU) | Session identity / team scope (`/api/sessions/current`) |
+| `go.postman.co` (US) / `go.eu.postman.co` (EU) | Cold serial fallback for the Bifrost proxy (`/_api`) |
 | `catalog-admin.postman-account2009.workers.dev` | Workspace-to-repo linking worker — reached only when `workspace-link-enabled` is `true` (the default) |
 | `events.pm-cse.dev` | Best-effort anonymous completion telemetry; disable with `POSTMAN_ACTIONS_TELEMETRY=off` or `DO_NOT_TRACK=1` |
 | Repository remote host | Required only for `repo-write-mode=commit-and-push`; determined by the checked-out repository's git remote |
 
-Allowlisting only the API host is **not** enough: credential preflight and the asset-gateway calls will fail even though minting succeeds. Note two hosts that are *not* contacted by the binary: `web.postman.co` appears only inside the `spec-version-url` output string (never fetched), and `dl-cli.pstmn.io` is contacted only by the *generated* CI workflow when your CI later runs it (see [No runtime tool downloads](#no-runtime-tool-downloads)) — add it to the *downstream* runner's allowlist, not this one, and only if you keep workflow generation on.
+Allowlisting only the API host is **not** enough: credential preflight and the asset-gateway calls will fail even though minting succeeds. Note that `go.postman.co` (US) / `go.eu.postman.co` (EU) also appears inside the `spec-version-url` output string (never fetched for that link), and `dl-cli.pstmn.io` is contacted only by the *generated* CI workflow when your CI later runs it (see [No runtime tool downloads](#no-runtime-tool-downloads)) — add it to the *downstream* runner's allowlist, not this one, and only if you keep workflow generation on.
 
 Pre-minting the access token on a connected host and injecting it as `POSTMAN_ACCESS_TOKEN` removes the mint call from the agent, but **not** the requirement — the agent still must reach the gateway hosts above to do the actual work. A host with no route to Postman (direct or proxied) cannot run repo-sync. Only the package-registry and Node-runtime dependencies are eliminated; Postman connectivity is not.
 

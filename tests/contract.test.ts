@@ -303,7 +303,7 @@ describe('postman-repo-sync-action contract', () => {
     const publicDocs = [readme, credentials, artifactLayout, cli].join('\n');
 
     expect(readme).toContain('postman-region: us');
-    expect(readme).toContain('Postman API Onboarding suite');
+    expect(readme).toContain('Postman Enterprise Automation Suite');
     expect(readme).toContain('[Security](SECURITY.md)');
     expect(readme).toContain('[Support](SUPPORT.md)');
     expect(readme).toContain('[Release policy](RELEASE_POLICY.md)');
@@ -312,7 +312,7 @@ describe('postman-repo-sync-action contract', () => {
     expect(readme).not.toMatch(/preview feature|public preview|private preview|in preview/i);
     expect(publicDocs).not.toMatch(/\binternal\b/i);
 
-    expect(credentials).toContain('postman-cs/postman-resolve-service-token-action@v2');
+    expect(credentials).toMatch(/postman-cs\/postman-resolve-service-token-action@v\d+/);
     expect(credentials).toContain('Legacy fallback');
     expect(credentials).toContain('non-service-account access token');
     expect(credentials).not.toContain('`off` skips');

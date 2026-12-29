@@ -1,4 +1,10 @@
+import {
+  parsePostmanRegion,
+  parsePostmanStack,
+  resolvePostmanEndpoints
+} from '@postman-cs/automation-core';
 import { POSTMAN_ENDPOINT_PROFILES } from './postman/base-urls.js';
+import { environmentFileName } from './postman/environment-yaml.js';
 import type { GitProvider } from './repo/context.js';
 
 export const DEFAULT_POSTMAN_CLI_INSTALL_URL = POSTMAN_ENDPOINT_PROFILES.prod.cliInstallUrl;
@@ -8,6 +14,7 @@ export const DEFAULT_POSTMAN_CLI_WINDOWS_INSTALL_URL =
 export type CiRunnerOs = 'linux' | 'windows';
 
 type CiWorkflowTemplateOptions = {
+  projectName?: string;
   postmanCliInstallUrl?: string;
   postmanCliWindowsInstallUrl?: string;
   postmanRegion?: string;
@@ -34,12 +41,9 @@ function validateHttpsInstallUrl(url: string): string {
   return url;
 }
 
-function resolvePostmanRegion(postmanRegionOption: string | undefined): string {
-  const postmanRegion = String(postmanRegionOption || '').trim() || 'us';
-  if (!['us', 'eu'].includes(postmanRegion)) {
-    throw new Error('postman-region must be one of: us, eu; got: ' + postmanRegion);
-  }
-  return postmanRegion;
+export interface GcWorkflowTemplateOptions {
+  postmanRegion?: string;
+  postmanStack?: string;
 }
 
 function resolveCiRunnerOs(runnerOsOption: string | undefined): CiRunnerOs {
@@ -50,6 +54,19 @@ function resolveCiRunnerOs(runnerOsOption: string | undefined): CiRunnerOs {
   throw new Error('ci-runner-os must be one of: linux, windows; got: ' + runnerOs);
 }
 
+function expectedEnvironmentFileName(projectName: string | undefined): string {
+  const name = String(projectName || '').trim();
+  return name ? environmentFileName(name, 'prod') : '';
+}
+
+function rubyStringLiteral(value: string): string {
+  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+}
+
+function powershellStringLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
 export function renderCiWorkflowTemplate(options: CiWorkflowTemplateOptions = {}): string {
   const runnerOs = resolveCiRunnerOs(options.runnerOs);
   if (runnerOs === 'windows') {
@@ -58,15 +75,22 @@ export function renderCiWorkflowTemplate(options: CiWorkflowTemplateOptions = {}
   const rawUrl =
     String(options.postmanCliInstallUrl || '').trim() || DEFAULT_POSTMAN_CLI_INSTALL_URL;
   const installUrl = validateHttpsInstallUrl(rawUrl);
-  const postmanRegion = resolvePostmanRegion(options.postmanRegion);
-  return buildCiWorkflowLines(installUrl, postmanRegion, options.privateMockAuth === true).join('\n');
+  const postmanRegion = parsePostmanRegion(options.postmanRegion);
+  return buildCiWorkflowLines(
+    installUrl,
+    postmanRegion,
+    options.privateMockAuth === true,
+    options.projectName
+  ).join('\n');
 }
 
 function buildCiWorkflowLines(
   installUrl: string,
   postmanRegion: string,
-  privateMockAuth: boolean
+  privateMockAuth: boolean,
+  projectName?: string
 ): string[] {
+  const expectedEnvironment = expectedEnvironmentFileName(projectName);
   return [
   'name: CI/CD Pipeline',
   'on:',
@@ -82,6 +106,8 @@ function buildCiWorkflowLines(
   'jobs:',
   '  test:',
   '    runs-on: ubuntu-latest',
+  '    env:',
+  "      HAS_SSL_CERT: ${{ secrets.POSTMAN_SSL_CLIENT_CERT_B64 != '' }}",
   '    steps:',
   '      - uses: actions/checkout@v5',
   '      - name: Install Postman CLI',
@@ -103,11 +129,18 @@ function buildCiWorkflowLines(
   "          environments = cloud.fetch('environments', {})",
   "          smoke = collections.find { |path, _| path.include?('[Smoke]') }&.last",
   "          contract = collections.find { |path, _| path.include?('[Contract]') }&.last",
-  "          environment = environments.find { |path, _| path.end_with?('/prod.postman_environment.json') }&.last || environments.values.first",
+  `          expected_environment = ${rubyStringLiteral(expectedEnvironment)}`,
+  "          environment = environments.find { |path, _| File.basename(path) == expected_environment }&.last unless expected_environment.empty?",
+  "          environment ||= environments.find { |path, _| File.basename(path) == 'prod.postman_environment.json' }&.last",
+  // A repo whose environments are named only `stage` or `dev` has no prod file to
+  // match, and aborting there would break generated CI that worked before the YAML
+  // migration. One environment is unambiguous, so use it; two or more without a
+  // prod match is a real ambiguity and still aborts.
+  "          environment ||= environments.values.first if environments.size == 1",
   "          missing = []",
-  "          missing << 'smoke collection' unless smoke",
-  "          missing << 'contract collection' unless contract",
-  "          missing << 'environment' unless environment",
+  "          missing << '[Smoke] collection' unless smoke",
+  "          missing << '[Contract] collection' unless contract",
+  "          missing << (expected_environment.empty? ? 'environment' : expected_environment) unless environment",
   "          abort(\"Missing Postman resource IDs in .postman/resources.yaml: #{missing.join(', ')}\") unless missing.empty?",
   "          File.open(ENV.fetch('GITHUB_ENV'), 'a') do |file|",
   "            file.puts(\"POSTMAN_SMOKE_COLLECTION_UID=#{smoke}\")",
@@ -116,7 +149,7 @@ function buildCiWorkflowLines(
   "          end",
   '          RUBY',
   '      - name: Decode SSL certificates',
-  "        if: ${{ secrets.POSTMAN_SSL_CLIENT_CERT_B64 != '' }}",
+  "        if: ${{ env.HAS_SSL_CERT == 'true' }}",
   '        env:',
   '          POSTMAN_SSL_CLIENT_CERT_B64: ${{ secrets.POSTMAN_SSL_CLIENT_CERT_B64 }}',
   '          POSTMAN_SSL_CLIENT_KEY_B64: ${{ secrets.POSTMAN_SSL_CLIENT_KEY_B64 }}',
@@ -233,8 +266,10 @@ function buildAdoWindowsCollectionRunLines(
 function buildAdoWindowsCiWorkflowLines(
   installUrl: string,
   postmanRegion: string,
-  privateMockAuth: boolean
+  privateMockAuth: boolean,
+  projectName?: string
 ): string[] {
+  const expectedEnvironment = expectedEnvironmentFileName(projectName);
   return [
     'trigger:',
     '  branches:',
@@ -279,22 +314,38 @@ function buildAdoWindowsCiWorkflowLines(
     "      $contract = ''",
     "      $environment = ''",
     "      $fallbackEnvironment = ''",
+    '      $environmentCount = 0',
+    `      $expectedEnvironment = ${powershellStringLiteral(expectedEnvironment)}`,
     "      foreach ($line in Get-Content -LiteralPath '.postman/resources.yaml') {",
-    "        if ($line -match '^  (collections|environments):\\s*$') { $section = $Matches[1]; continue }",
+    "        if ($line -match '^  (collections|environments|specs):\\s*$') { $section = $Matches[1]; continue }",
     "        if ($line -notmatch '^    (.+?):\\s+(.+?)\\s*$') { continue }",
-    "        $key = $Matches[1].Trim().Trim(\"'\").Trim('\"')",
+    "        $rawKey = $Matches[1].Trim()",
+    "        if ($rawKey.StartsWith(\"'\") -and $rawKey.EndsWith(\"'\")) {",
+    "          $key = $rawKey.Substring(1, $rawKey.Length - 2) -replace \"''\", \"'\"",
+    "        } elseif ($rawKey.StartsWith('\"') -and $rawKey.EndsWith('\"')) {",
+    "          $key = $rawKey.Substring(1, $rawKey.Length - 2)",
+    "        } else {",
+    "          $key = $rawKey",
+    "        }",
     "        $value = $Matches[2].Trim().Trim(\"'\").Trim('\"')",
     "        if ($section -eq 'collections' -and $key -match '\\[Smoke\\]') { $smoke = $value }",
     "        if ($section -eq 'collections' -and $key -match '\\[Contract\\]') { $contract = $value }",
     "        if ($section -eq 'environments') {",
+    '          $environmentCount += 1',
     "          if ([string]::IsNullOrWhiteSpace($fallbackEnvironment)) { $fallbackEnvironment = $value }",
-    "          if ($key -match 'prod\\.postman_environment\\.json$') { $environment = $value }",
+    "          $fileName = [IO.Path]::GetFileName($key)",
+    "          if ($fileName -eq $expectedEnvironment) { $environment = $value }",
+    "          if ([string]::IsNullOrWhiteSpace($environment) -and $fileName -eq 'prod.postman_environment.json') { $environment = $value }",
     '        }',
     '      }',
-    '      if ([string]::IsNullOrWhiteSpace($environment)) { $environment = $fallbackEnvironment }',
-    "      if ([string]::IsNullOrWhiteSpace($smoke)) { throw 'Missing smoke collection UID in .postman/resources.yaml' }",
-    "      if ([string]::IsNullOrWhiteSpace($contract)) { throw 'Missing contract collection UID in .postman/resources.yaml' }",
-    "      if ([string]::IsNullOrWhiteSpace($environment)) { throw 'Missing environment UID in .postman/resources.yaml' }",
+    // Matches the Ruby resolvers: a single environment is unambiguous, so use it
+    // rather than aborting a pipeline that worked before the YAML migration.
+    '      if ([string]::IsNullOrWhiteSpace($environment) -and $environmentCount -eq 1) { $environment = $fallbackEnvironment }',
+    "      $missing = @()",
+    "      if ([string]::IsNullOrWhiteSpace($smoke)) { $missing += '[Smoke] collection' }",
+    "      if ([string]::IsNullOrWhiteSpace($contract)) { $missing += '[Contract] collection' }",
+    "      if ([string]::IsNullOrWhiteSpace($environment)) { $missing += $(if ($expectedEnvironment) { $expectedEnvironment } else { 'environment' }) }",
+    "      if ($missing.Count) { throw ('Missing Postman resource IDs in .postman/resources.yaml: ' + ($missing -join ', ')) }",
     '      Write-Host "##vso[task.setvariable variable=POSTMAN_SMOKE_COLLECTION_UID]$smoke"',
     '      Write-Host "##vso[task.setvariable variable=POSTMAN_CONTRACT_COLLECTION_UID]$contract"',
     '      Write-Host "##vso[task.setvariable variable=POSTMAN_ENVIRONMENT_UID]$environment"',
@@ -328,8 +379,10 @@ function buildAdoWindowsCiWorkflowLines(
 function buildAdoCiWorkflowLines(
   installUrl: string,
   postmanRegion: string,
-  privateMockAuth: boolean
+  privateMockAuth: boolean,
+  projectName?: string
 ): string[] {
+  const expectedEnvironment = expectedEnvironmentFileName(projectName);
   return [
   'trigger:',
   '  branches:',
@@ -357,16 +410,29 @@ function buildAdoCiWorkflowLines(
   '    env:',
   '      POSTMAN_API_KEY: $(POSTMAN_API_KEY)',
   '  - script: |',
-  "      SMOKE=$(grep '\\[Smoke\\]' .postman/resources.yaml | grep -v '^ *-' | head -1 | awk -F': ' '{print $NF}')",
-  "      CONTRACT=$(grep '\\[Contract\\]' .postman/resources.yaml | grep -v '^ *-' | head -1 | awk -F': ' '{print $NF}')",
-  "      ENV=$(grep 'prod\\.postman_environment\\.json' .postman/resources.yaml | grep -v '^ *-' | head -1 | awk -F': ' '{print $NF}')",
-  "      ENV=${ENV:-$(grep '\\.postman_environment\\.json' .postman/resources.yaml | grep -v '^ *-' | head -1 | awk -F': ' '{print $NF}')}",
-  '      [ -n "$SMOKE" ] || { echo "Missing smoke collection UID in .postman/resources.yaml"; exit 1; }',
-  '      [ -n "$CONTRACT" ] || { echo "Missing contract collection UID in .postman/resources.yaml"; exit 1; }',
-  '      [ -n "$ENV" ] || { echo "Missing environment UID in .postman/resources.yaml"; exit 1; }',
-  '      echo "##vso[task.setvariable variable=POSTMAN_SMOKE_COLLECTION_UID]$SMOKE"',
-  '      echo "##vso[task.setvariable variable=POSTMAN_CONTRACT_COLLECTION_UID]$CONTRACT"',
-  '      echo "##vso[task.setvariable variable=POSTMAN_ENVIRONMENT_UID]$ENV"',
+  "      ruby <<'RUBY'",
+  "      require 'yaml'",
+  "      config = YAML.load_file('.postman/resources.yaml') || {}",
+  "      cloud = config.fetch('canonical', config.fetch('cloudResources', {}))",
+  "      collections = cloud.fetch('collections', {})",
+  "      environments = cloud.fetch('environments', {})",
+  "      smoke = collections.find { |path, _| path.include?('[Smoke]') }&.last",
+  "      contract = collections.find { |path, _| path.include?('[Contract]') }&.last",
+  `      expected_environment = ${rubyStringLiteral(expectedEnvironment)}`,
+  "      environment = environments.find { |path, _| File.basename(path) == expected_environment }&.last unless expected_environment.empty?",
+  "      environment ||= environments.find { |path, _| File.basename(path) == 'prod.postman_environment.json' }&.last",
+  // See the GitHub resolver: one environment is unambiguous, two or more without a
+  // prod match still aborts.
+  "      environment ||= environments.values.first if environments.size == 1",
+  "      missing = []",
+  "      missing << '[Smoke] collection' unless smoke",
+  "      missing << '[Contract] collection' unless contract",
+  "      missing << (expected_environment.empty? ? 'environment' : expected_environment) unless environment",
+  "      abort(\"Missing Postman resource IDs in .postman/resources.yaml: #{missing.join(', ')}\") unless missing.empty?",
+  "      puts \"##vso[task.setvariable variable=POSTMAN_SMOKE_COLLECTION_UID]#{smoke}\"",
+  "      puts \"##vso[task.setvariable variable=POSTMAN_CONTRACT_COLLECTION_UID]#{contract}\"",
+  "      puts \"##vso[task.setvariable variable=POSTMAN_ENVIRONMENT_UID]#{environment}\"",
+  '      RUBY',
   '    displayName: Resolve Postman Resource IDs',
   '  - script: |',
   '      mkdir -p "$(Agent.TempDirectory)/postman-ssl"',
@@ -465,12 +531,23 @@ function buildAdoCiWorkflowLines(
   ];
 }
 
-export function renderGcWorkflowTemplate(): string {
+export function renderGcWorkflowTemplate(options: GcWorkflowTemplateOptions = {}): string {
+  const postmanRegion = parsePostmanRegion(options.postmanRegion);
+  const postmanStack = parsePostmanStack(options.postmanStack);
+  resolvePostmanEndpoints(postmanStack, postmanRegion);
+  const endpointArgs = [
+    ...(postmanRegion !== 'us' ? [`--postman-region ${postmanRegion}`] : []),
+    ...(postmanStack !== 'prod' ? [`--postman-stack ${postmanStack}`] : [])
+  ];
+  const endpointSuffix = endpointArgs.length > 0 ? ` ${endpointArgs.join(' ')}` : '';
   return [
   'name: Postman Preview GC',
   'on:',
+  // The delete event takes no branches/tags filter (GitHub only allows one on
+  // merge_group, push, pull_request, pull_request_target, and workflow_run).
+  // The previous ["**"] was a match-everything wildcard, so dropping it leaves
+  // the trigger behaviour unchanged.
   '  delete:',
-  '    branches: ["**"]',
   '  pull_request:',
   '    types: [closed]',
   '  schedule:',
@@ -504,9 +581,9 @@ export function renderGcWorkflowTemplate(): string {
   '          # provider ambient credential (GITHUB_TOKEN via git ls-remote) for branch existence.',
   '          # Daily scheduled run is the retention executor (TTL contract of last resort).',
   '          if [ -n "${{ inputs.branch }}" ]; then',
-  '            npx @postman-cs/onboarding-repo-sync gc --branch "${{ inputs.branch }}" --workspace-id "$POSTMAN_WORKSPACE_ID" --repo-url "$REPO_URL"',
+  `            npx @postman-cs/onboarding-repo-sync gc --branch "\${{ inputs.branch }}" --workspace-id "$POSTMAN_WORKSPACE_ID" --repo-url "$REPO_URL"${endpointSuffix}`,
   '          else',
-  '            npx @postman-cs/onboarding-repo-sync gc --workspace-id "$POSTMAN_WORKSPACE_ID" --repo-url "$REPO_URL"',
+  `            npx @postman-cs/onboarding-repo-sync gc --workspace-id "$POSTMAN_WORKSPACE_ID" --repo-url "$REPO_URL"${endpointSuffix}`,
   '          fi',
   '      - name: Orphan audit summary (job summary)',
   '        if: always()',
@@ -528,12 +605,12 @@ export function getCiWorkflowTemplate(
     const rawUrl = runnerOs === 'windows'
       ? String(options.postmanCliWindowsInstallUrl || '').trim() || DEFAULT_POSTMAN_CLI_WINDOWS_INSTALL_URL
       : String(options.postmanCliInstallUrl || '').trim() || DEFAULT_POSTMAN_CLI_INSTALL_URL;
-    const postmanRegion = resolvePostmanRegion(options.postmanRegion);
+    const postmanRegion = parsePostmanRegion(options.postmanRegion);
     const installUrl = validateHttpsInstallUrl(rawUrl);
     const privateMockAuth = options.privateMockAuth === true;
     return (runnerOs === 'windows'
-      ? buildAdoWindowsCiWorkflowLines(installUrl, postmanRegion, privateMockAuth)
-      : buildAdoCiWorkflowLines(installUrl, postmanRegion, privateMockAuth)
+      ? buildAdoWindowsCiWorkflowLines(installUrl, postmanRegion, privateMockAuth, options.projectName)
+      : buildAdoCiWorkflowLines(installUrl, postmanRegion, privateMockAuth, options.projectName)
     ).join('\n');
   }
   return renderCiWorkflowTemplate(options);

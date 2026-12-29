@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -11,6 +11,9 @@ import {
   renderCiWorkflowTemplate,
   renderGcWorkflowTemplate
 } from '../src/lib/ci-workflow-template.js';
+import { environmentFileName } from '../src/lib/postman/environment-yaml.js';
+import { parseCliArgs } from '../src/cli.js';
+import { resolveInputs } from '../src/index.js';
 
 type ExecPwshOptions = {
   cwd?: string;
@@ -533,6 +536,143 @@ describe('renderCiWorkflowTemplate', () => {
     expect(azureScriptBodies).not.toContain('$(POSTMAN_ENVIRONMENT_UID)');
   });
 
+  it('resolves the project-named environment before the exact legacy migration filename', () => {
+    const projectName = `Core API ${'a'.repeat(100)} #{raise 'boom'} $(bad)`;
+    const expectedFileName = environmentFileName(projectName, 'prod');
+    const rawFileName = `${projectName} - prod.environment.yaml`;
+    const options = { projectName };
+    const workflows = [
+      renderCiWorkflowTemplate(options),
+      getCiWorkflowTemplate('azure-devops', options),
+      getCiWorkflowTemplate('azure-devops', { ...options, runnerOs: 'windows' })
+    ];
+
+    for (const workflow of workflows) {
+      expect(workflow).toContain(expectedFileName);
+      expect(workflow).not.toContain(rawFileName);
+      expect(workflow).toContain('prod.postman_environment.json');
+      expect(workflow).not.toContain('environments.values.first if expected_environment.empty?');
+    }
+    expect(workflows[0]).toContain("expected_environment = 'Core API");
+    expect(workflows[1]).toContain("expected_environment = 'Core API");
+    expect(workflows[2]).toContain("$expectedEnvironment = 'Core API");
+  });
+
+  // The generated resolver is the only consumer of the environment manifest, and
+  // a repo whose environments are named only `stage` or `dev` has no prod file to
+  // match. Before these cases the resolver aborted there, which turned working
+  // generated CI into a hard failure purely because the artifact was renamed.
+  describe('generated environment resolution', () => {
+    const manifest = (environments: string[]): string =>
+      [
+        'canonical:',
+        '  collections:',
+        "    '../postman/collections/[Smoke] Core': smoke-uid",
+        "    '../postman/collections/[Contract] Core': contract-uid",
+        '  environments:',
+        ...environments,
+        ''
+      ].join('\n');
+
+    function rubyResolver(workflow: string): string {
+      const lines = workflow.split('\n');
+      const start = lines.findIndex((line) => line.trim() === "ruby <<'RUBY'");
+      const end = lines.findIndex((line, index) => index > start && line.trim() === 'RUBY');
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const body = lines.slice(start + 1, end);
+      const indent = body.reduce(
+        (least, line) =>
+          line.trim() ? Math.min(least, line.length - line.trimStart().length) : least,
+        Number.POSITIVE_INFINITY
+      );
+      return `${body.map((line) => line.slice(indent)).join('\n')}\n`;
+    }
+
+    function resolve(
+      workflow: string,
+      environments: string[]
+    ): { status: number | null; output: string; exported: string } {
+      const sandbox = mkdtempSync(path.join(tmpdir(), 'ci-environment-resolve-'));
+      try {
+        mkdirSync(path.join(sandbox, '.postman'), { recursive: true });
+        writeFileSync(path.join(sandbox, '.postman', 'resources.yaml'), manifest(environments));
+        writeFileSync(path.join(sandbox, 'resolve.rb'), rubyResolver(workflow));
+        const exportedPath = path.join(sandbox, 'github-env');
+        writeFileSync(exportedPath, '');
+        const result = spawnSync('ruby', ['resolve.rb'], {
+          cwd: sandbox,
+          encoding: 'utf8',
+          env: { ...process.env, GITHUB_ENV: exportedPath }
+        });
+        return {
+          status: result.status,
+          output: `${result.stdout ?? ''}\n${result.stderr ?? ''}`,
+          exported: readFileSync(exportedPath, 'utf8')
+        };
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
+
+    const builders: [string, string][] = [
+      ['github', renderCiWorkflowTemplate({ projectName: 'Core' })],
+      ['azure-devops', getCiWorkflowTemplate('azure-devops', { projectName: 'Core' })]
+    ];
+
+    for (const [label, workflow] of builders) {
+      it(`${label}: resolves the sole environment when no prod file exists`, () => {
+        const result = resolve(workflow, [
+          "    '../postman/environments/Core - stage.environment.yaml': stage-uid"
+        ]);
+
+        expect(result.status).toBe(0);
+        expect(`${result.exported}${result.output}`).toContain('stage-uid');
+      });
+
+      it(`${label}: prefers the prod environment over a sole-environment fallback`, () => {
+        const result = resolve(workflow, [
+          "    '../postman/environments/Core - stage.environment.yaml': stage-uid",
+          "    '../postman/environments/Core - prod.environment.yaml': prod-uid"
+        ]);
+
+        expect(result.status).toBe(0);
+        const resolved = `${result.exported}${result.output}`;
+        expect(resolved).toContain('prod-uid');
+        expect(resolved).not.toContain('stage-uid');
+      });
+
+      it(`${label}: aborts when two environments exist and neither is prod`, () => {
+        const result = resolve(workflow, [
+          "    '../postman/environments/Core - stage.environment.yaml': stage-uid",
+          "    '../postman/environments/Core - dev.environment.yaml': dev-uid"
+        ]);
+
+        expect(result.status).not.toBe(0);
+        expect(result.output).toContain('Core - prod.environment.yaml');
+      });
+    }
+  });
+
+  it('keeps Windows resource parsing scoped to environment entries with YAML apostrophe keys', () => {
+    const workflow = getCiWorkflowTemplate('azure-devops', {
+      projectName: "O'Brien #1",
+      runnerOs: 'windows'
+    });
+    const literalApostropheWorkflow = getCiWorkflowTemplate('azure-devops', {
+      projectName: "O''Brien",
+      runnerOs: 'windows'
+    });
+
+    expect(workflow).toContain("$expectedEnvironment = 'O''Brien #1 - prod.environment.yaml'");
+    expect(literalApostropheWorkflow).toContain(
+      "$expectedEnvironment = 'O''''Brien - prod.environment.yaml'"
+    );
+    expect(workflow).toContain("(collections|environments|specs):\\s*$");
+    expect(workflow).toContain('$rawKey.StartsWith("\'")');
+    expect(workflow).toContain('$rawKey.Substring(1, $rawKey.Length - 2) -replace "\'\'", "\'"');
+  });
+
   it('renders a native PowerShell Azure DevOps workflow for Windows runners', () => {
     const ciWorkflow = getCiWorkflowTemplate('azure-devops', {
       postmanCliWindowsInstallUrl: 'https://dl-cli.pstmn.io/install/win64.ps1',
@@ -665,7 +805,8 @@ normalize_azure_optional_var POSTMAN_SSL_CLIENT_PASSPHRASE
     it('executes the generated PowerShell resource resolver against the canonical manifest', { timeout: PWSH_TEST_TIMEOUT_MS }, () => {
       const parsed = parse(
         getCiWorkflowTemplate('azure-devops', {
-          runnerOs: 'windows'
+          runnerOs: 'windows',
+          projectName: 'Core'
         })
       );
       const resolveStep = parsed.steps.find(
@@ -683,7 +824,7 @@ normalize_azure_optional_var POSTMAN_SSL_CLIENT_PASSPHRASE
             '    ../postman/collections/[Smoke] Core: smoke-uid',
             '    ../postman/collections/[Contract] Core: contract-uid',
             '  environments:',
-            '    ../postman/environments/prod.postman_environment.json: env-uid',
+            '    ../postman/environments/Core - prod.environment.yaml: env-uid',
             ''
           ].join('\n'),
           'utf8'
@@ -702,6 +843,66 @@ normalize_azure_optional_var POSTMAN_SSL_CLIENT_PASSPHRASE
       } finally {
         rmSync(sandbox, { recursive: true, force: true });
       }
+    });
+
+    // The Windows resolver tracked only the first environment value, so it could not
+    // tell one environment from several. Same fallback rule as the Ruby resolvers:
+    // a sole environment is unambiguous, two or more without a prod match is not.
+    function resolveWindowsEnvironment(environments: string[]): string {
+      const parsed = parse(
+        getCiWorkflowTemplate('azure-devops', { runnerOs: 'windows', projectName: 'Core' })
+      );
+      const resolveStep = parsed.steps.find(
+        (step: { displayName?: string }) => step.displayName === 'Resolve Postman Resource IDs'
+      );
+      const sandbox = mkdtempSync(path.join(tmpdir(), 'repo-sync-windows-environment-'));
+      try {
+        mkdirSync(path.join(sandbox, '.postman'), { recursive: true });
+        writeFileSync(
+          path.join(sandbox, '.postman', 'resources.yaml'),
+          [
+            'version: 2',
+            'canonical:',
+            '  collections:',
+            '    ../postman/collections/[Smoke] Core: smoke-uid',
+            '    ../postman/collections/[Contract] Core: contract-uid',
+            '  environments:',
+            ...environments,
+            ''
+          ].join('\n'),
+          'utf8'
+        );
+        return execPwsh(resolveStep.pwsh, { cwd: sandbox });
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
+
+    it('resolves the sole environment when no prod file exists', { timeout: PWSH_TEST_TIMEOUT_MS }, () => {
+      const output = resolveWindowsEnvironment([
+        '    ../postman/environments/Core - stage.environment.yaml: stage-uid'
+      ]);
+
+      expect(output).toContain(
+        '##vso[task.setvariable variable=POSTMAN_ENVIRONMENT_UID]stage-uid'
+      );
+    });
+
+    it('aborts when two environments exist and neither is prod', { timeout: PWSH_TEST_TIMEOUT_MS }, () => {
+      let failure: (Error & { stderr?: string | Buffer }) | undefined;
+      try {
+        resolveWindowsEnvironment([
+          '    ../postman/environments/Core - stage.environment.yaml: stage-uid',
+          '    ../postman/environments/Core - dev.environment.yaml: dev-uid'
+        ]);
+      } catch (error) {
+        failure = error as Error & { stderr?: string | Buffer };
+      }
+
+      expect(failure).toBeDefined();
+      expect(`${failure?.stderr ?? ''}${failure?.message ?? ''}`).toContain(
+        'Core - prod.environment.yaml'
+      );
     });
 
     it('forwards RESPONSE_TIME_THRESHOLD through the full generated Smoke pwsh body', { timeout: PWSH_TEST_TIMEOUT_MS }, () => {
@@ -797,6 +998,60 @@ describe('renderGcWorkflowTemplate', () => {
     expect(workflow).toContain('cron: "0 2 * * *"');
     expect(workflow).toContain('cli.cjs gc');
     expect(workflow).toContain('gc-summary-json');
+    expect(workflow).not.toContain('--postman-region');
+    expect(workflow).not.toContain('--postman-stack');
+  });
+
+  it('propagates EU region and beta stack flags into generated GC invocations and parses through CLI input resolution', () => {
+    expect(renderCiWorkflowTemplate({ postmanRegion: 'EU' })).toContain('--region eu');
+
+    const euWorkflow = renderGcWorkflowTemplate({ postmanRegion: 'EU' });
+    expect(parse(euWorkflow)).toMatchObject({ name: 'Postman Preview GC' });
+    const euLines = euWorkflow
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('npx @postman-cs/onboarding-repo-sync gc '));
+    expect(euLines).toHaveLength(2);
+    for (const line of euLines) {
+      expect(line).toContain('--postman-region eu');
+      expect(line).not.toContain('--postman-stack');
+      const flags = line
+        .replace(/^npx @postman-cs\/onboarding-repo-sync gc /, '')
+        .replace(/--branch "\$\{\{ inputs\.branch \}\}" /, '')
+        .replace('"$POSTMAN_WORKSPACE_ID"', 'ws-eu')
+        .replace('"$REPO_URL"', 'https://github.com/acme/eu-svc')
+        .split(/\s+/);
+      const inputs = resolveInputs(parseCliArgs(flags, {}).inputEnv);
+      expect(inputs.postmanRegion).toBe('eu');
+      expect(inputs.postmanApiBase).toBe('https://api.eu.postman.com');
+      expect(inputs.postmanBifrostBase).toBe('https://bifrost-premium-https.gw.eu.postman.com');
+      expect(inputs.postmanIapubBase).toBe('https://iapub.eu.postman.co');
+    }
+
+    const betaWorkflow = renderGcWorkflowTemplate({ postmanStack: 'BETA' });
+    expect(parse(betaWorkflow)).toMatchObject({ name: 'Postman Preview GC' });
+    const betaLines = betaWorkflow
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('npx @postman-cs/onboarding-repo-sync gc '));
+    expect(betaLines).toHaveLength(2);
+    for (const line of betaLines) {
+      expect(line).toContain('--postman-stack beta');
+      expect(line).not.toContain('--postman-region');
+      const flags = line
+        .replace(/^npx @postman-cs\/onboarding-repo-sync gc /, '')
+        .replace(/--branch "\$\{\{ inputs\.branch \}\}" /, '')
+        .replace('"$POSTMAN_WORKSPACE_ID"', 'ws-beta')
+        .replace('"$REPO_URL"', 'https://github.com/acme/beta-svc')
+        .split(/\s+/);
+      const inputs = resolveInputs(parseCliArgs(flags, {}).inputEnv);
+      expect(inputs.postmanStack).toBe('beta');
+      expect(inputs.postmanApiBase).toBe('https://api.getpostman-beta.com');
+    }
+
+    expect(() =>
+      renderGcWorkflowTemplate({ postmanStack: 'beta', postmanRegion: 'eu' })
+    ).toThrow(/postman-region=eu/);
   });
 });
 
@@ -938,4 +1193,156 @@ describe('private mock runtime credential wiring', () => {
       );
     }
   );
+});
+
+// GitHub restricts which contexts an expression may reference, and the
+// restriction varies by workflow key. `secrets` is available in `env:`, `with:`,
+// and `run:`, but NOT in `jobs.<id>.if` or `jobs.<id>.steps.<id>.if`: those
+// expressions are evaluated before the job reaches a runner, outside the
+// machinery that decrypts secrets. Referencing an unavailable context is not a
+// runtime no-op -- GitHub rejects the whole file with "Unrecognized named-value"
+// and the run startup-fails with zero jobs, so the generated pipeline never
+// reports anything. Asserting the step *exists* cannot catch that; only reading
+// the expressions can.
+// https://docs.github.com/en/actions/learn-github-actions/contexts#context-availability
+const GITHUB_CONTEXT_NAMES = [
+  'github',
+  'env',
+  'vars',
+  'job',
+  'jobs',
+  'steps',
+  'runner',
+  'secrets',
+  'strategy',
+  'matrix',
+  'needs',
+  'inputs'
+] as const;
+
+const CONTEXTS_ALLOWED_IN_JOB_IF = ['github', 'needs', 'vars', 'inputs'];
+
+const CONTEXTS_ALLOWED_IN_STEP_IF = [
+  'env',
+  'github',
+  'inputs',
+  'job',
+  'matrix',
+  'needs',
+  'runner',
+  'steps',
+  'strategy',
+  'vars'
+];
+
+function contextsReferenced(expression: unknown): string[] {
+  const text = String(expression ?? '');
+  return GITHUB_CONTEXT_NAMES.filter((name) =>
+    new RegExp(`\\b${name}\\s*\\.`).test(text)
+  );
+}
+
+type ParsedJob = {
+  if?: unknown;
+  steps?: { name?: string; if?: unknown }[];
+};
+
+function illegalContextUses(workflowYaml: string): string[] {
+  const parsed = parse(workflowYaml) as { jobs?: Record<string, ParsedJob> };
+  const violations: string[] = [];
+
+  for (const [jobId, job] of Object.entries(parsed.jobs ?? {})) {
+    if (job.if !== undefined) {
+      for (const context of contextsReferenced(job.if)) {
+        if (!CONTEXTS_ALLOWED_IN_JOB_IF.includes(context)) {
+          violations.push(`jobs.${jobId}.if references "${context}": ${String(job.if)}`);
+        }
+      }
+    }
+
+    for (const [index, step] of (job.steps ?? []).entries()) {
+      if (step.if === undefined) continue;
+      for (const context of contextsReferenced(step.if)) {
+        if (!CONTEXTS_ALLOWED_IN_STEP_IF.includes(context)) {
+          const label = step.name ? `"${step.name}"` : `#${index}`;
+          violations.push(
+            `jobs.${jobId}.steps ${label} if references "${context}": ${String(step.if)}`
+          );
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
+describe('generated GitHub workflow expression contexts', () => {
+  // Every GitHub-provider variant the renderers can emit. Azure DevOps output is
+  // excluded on purpose: `condition: ne(variables['...'], '')` is legal there
+  // because ADO maps secrets into the variables namespace, which is where the
+  // GitHub template's original `if: ${{ secrets.* }}` gate came from.
+  const githubWorkflows = (): { label: string; yaml: string }[] => [
+    { label: 'ci (defaults)', yaml: renderCiWorkflowTemplate() },
+    { label: 'ci (eu region)', yaml: renderCiWorkflowTemplate({ postmanRegion: 'eu' }) },
+    {
+      label: 'ci (private mock auth)',
+      yaml: renderCiWorkflowTemplate({ privateMockAuth: true })
+    },
+    { label: 'preview gc', yaml: renderGcWorkflowTemplate() }
+  ];
+
+  it.each(githubWorkflows())(
+    'never references an unavailable context in an if: expression [$label]',
+    ({ yaml }) => {
+      expect(illegalContextUses(yaml)).toEqual([]);
+    }
+  );
+
+  it('gates the SSL decode step on a job-level env flag, not on secrets', () => {
+    const parsed = parse(renderCiWorkflowTemplate());
+
+    // Job-level env MAY read secrets; the step if: reads the resulting flag.
+    // `secrets.X != ''` becomes the string "true"/"false" once it passes
+    // through env, hence the string comparison.
+    expect(parsed.jobs.test.env).toMatchObject({
+      HAS_SSL_CERT: "${{ secrets.POSTMAN_SSL_CLIENT_CERT_B64 != '' }}"
+    });
+
+    const sslStep = parsed.jobs.test.steps.find(
+      (step: { name?: string }) => step.name === 'Decode SSL certificates'
+    );
+    expect(sslStep.if).toBe("${{ env.HAS_SSL_CERT == 'true' }}");
+  });
+
+  // Belt-and-braces over the specific contract above: actionlint knows the full
+  // context-availability matrix and every other rule GitHub enforces at parse
+  // time. CI installs it and exports ACTIONLINT_BIN (.github/workflows/ci.yml),
+  // so this runs on every PR; it skips on a dev machine without the binary
+  // rather than forcing a new hard dependency.
+  const actionlintBin = process.env.ACTIONLINT_BIN?.trim();
+
+  it.skipIf(!actionlintBin)('passes actionlint as a real workflow file', () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'generated-workflow-lint-'));
+    try {
+      const workflowDir = path.join(workspace, '.github', 'workflows');
+      mkdirSync(workflowDir, { recursive: true });
+      // Explicit paths, not actionlint's directory auto-discovery: that walks
+      // parent directories looking for a git root and errors out in a bare
+      // temp dir.
+      const workflowPaths = githubWorkflows().map(({ label, yaml }) => {
+        const slug = label.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+        const workflowPath = path.join(workflowDir, `${slug}.yml`);
+        writeFileSync(workflowPath, yaml);
+        return workflowPath;
+      });
+
+      execFileSync(actionlintBin as string, ['-no-color', ...workflowPaths], {
+        cwd: workspace,
+        encoding: 'utf8',
+        stdio: 'pipe'
+      });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });

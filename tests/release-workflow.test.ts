@@ -223,7 +223,7 @@ describe('release workflow publishing contract', () => {
     );
     expect(verifier).not.toContain('__FILL_PROVIDER_');
     expect(verifier).toContain(
-      'E2E_GATE_PEER_TAGS: \'{"postman-cs/postman-api-onboarding-action":"v3.5.8","postman-cs/postman-bootstrap-action":"v2.21.9","postman-cs/postman-insights-onboarding-action":"v2.5.2","postman-cs/postman-resolve-service-token-action":"v2.2.4","postman-cs/postman-smoke-flow-action":"v3.7.4"}\''
+      'E2E_GATE_PEER_TAGS: \'{"postman-cs/postman-api-onboarding-action":"v3.5.14","postman-cs/postman-bootstrap-action":"v2.23.3","postman-cs/postman-insights-onboarding-action":"v2.5.3","postman-cs/postman-resolve-service-token-action":"v2.2.6","postman-cs/postman-smoke-flow-action":"v3.8.0"}\''
     );
     expect(verifier).not.toContain('E2E_GATE_REGISTRY_REVISION');
     expect(verifier).not.toContain('E2E_GATE_CONTRACT_SCENARIOS');
@@ -492,6 +492,11 @@ describe('release workflow notify-composite dispatch execution', () => {
       encoding: 'utf-8',
       env: {
         ...process.env,
+        // --noprofile/--norc do not suppress BASH_ENV/ENV startup files, and
+        // those can redefine gh as a shell function that shadows the tmpDir
+        // stub below. Unset them so the PATH-injected mock is the gh resolved.
+        BASH_ENV: undefined,
+        ENV: undefined,
         GH_TOKEN: ghToken,
         GITHUB_REPOSITORY: 'postman-cs/postman-repo-sync-action',
         GH_CALL_LOG: logFile,

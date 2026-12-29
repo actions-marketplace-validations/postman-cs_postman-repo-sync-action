@@ -26,6 +26,7 @@
     "verify:dist": "npm run build && npm run verify:dist:assert",
     "docs:tables": "node scripts/render-action-tables.mjs",
     "docs:pins": "node scripts/check-doc-pins.mjs",
+    "docs:pins:write": "node scripts/check-doc-pins.mjs --write",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "test": "vitest run --exclude tests/ci-workflow-template.test.ts && vitest run tests/ci-workflow-template.test.ts && node --test .github/scripts/dispatch-e2e-monitor.test.mjs .github/scripts/prefetch-vendored-deps.test.mjs .github/scripts/verify-e2e-release.test.mjs",
@@ -54,7 +55,8 @@
   "dependencies": {
     "@actions/core": "^3.0.1",
     "@actions/exec": "^3.0.0",
-    "@postman-cs/automation-core": "^1.8.1",
+    "@postman-cs/automation-core": "^1.9.0",
+    "@postman/fs-utils": "0.3.1",
     "js-yaml": "^5.2.1",
     "libsodium-wrappers": "0.8.4",
     "undici": "^8.10.0"

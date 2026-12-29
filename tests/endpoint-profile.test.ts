@@ -43,10 +43,23 @@ describe('repo-sync endpoint profile defaults', () => {
       fallbackBaseUrl: 'https://go.postman-beta.co/_api',
       iapubBaseUrl: 'https://iapub.postman.co'
     });
-    expect(resolvePostmanEndpointProfile('prod', 'eu', {}).apiBaseUrl).toBe(
-      'https://api.eu.postman.com'
-    );
     expect(POSTMAN_ENDPOINT_PROFILES.prod.apiBaseUrl).toBe('https://api.getpostman.com');
+  });
+
+  it('routes every identity and gateway host to the EU stack for region eu', () => {
+    const eu = resolvePostmanEndpointProfile('prod', 'eu', {});
+    expect(eu).toMatchObject({
+      apiBaseUrl: 'https://api.eu.postman.com',
+      bifrostBaseUrl: 'https://bifrost-premium-https.gw.eu.postman.com',
+      fallbackBaseUrl: 'https://go.eu.postman.co/_api',
+      iapubBaseUrl: 'https://iapub.eu.postman.co'
+    });
+    // An EU-minted token is rejected by US hosts, so no credential-bearing host
+    // may remain on the US profile.
+    const us = resolvePostmanEndpointProfile('prod', 'us', {});
+    for (const key of ['apiBaseUrl', 'bifrostBaseUrl', 'fallbackBaseUrl', 'iapubBaseUrl'] as const) {
+      expect(eu[key], key).not.toBe(us[key]);
+    }
   });
 
   it('still rejects beta+eu with the emulator armed', () => {
@@ -177,6 +190,33 @@ describe('repo-sync emulator endpoint profile fail-closed validation', () => {
           armed({ ...COMPLETE_OVERRIDES, [envName]: 'ftp://127.0.0.1:8081' })
         )
       ).toThrow(envName);
+    }
+  );
+
+  it.each([
+    'http://169.254.169.254/latest',
+    'http://10.0.0.8/api',
+    'https://attacker.example/api'
+  ])('rejects a non-loopback emulator endpoint %s', (value) => {
+    expect(() =>
+      resolvePostmanEndpointProfile(
+        'prod',
+        'us',
+        armed({ ...COMPLETE_OVERRIDES, [ENDPOINT_OVERRIDE_ENV.apiBaseUrl]: value })
+      )
+    ).toThrow(/ENDPOINT_PROFILE_OVERRIDE_INVALID.*loopback/);
+  });
+
+  it.each(['http://localhost:8081/api', 'http://127.0.0.2:8081/api', 'https://[::1]:8443/api'])(
+    'accepts loopback emulator endpoint %s',
+    (value) => {
+      expect(
+        resolvePostmanEndpointProfile(
+          'prod',
+          'us',
+          armed({ ...COMPLETE_OVERRIDES, [ENDPOINT_OVERRIDE_ENV.apiBaseUrl]: value })
+        ).apiBaseUrl
+      ).toBe(value);
     }
   );
 });

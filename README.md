@@ -1,10 +1,10 @@
-# Postman Onboarding: Repo Sync
+# Postman Enterprise Automation: Repo Sync
 
 [![CI](https://github.com/postman-cs/postman-repo-sync-action/actions/workflows/ci.yml/badge.svg)](https://github.com/postman-cs/postman-repo-sync-action/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/postman-cs/postman-repo-sync-action?sort=semver)](https://github.com/postman-cs/postman-repo-sync-action/releases) [![npm](https://img.shields.io/npm/v/%40postman-cs%2Fonboarding-repo-sync)](https://www.npmjs.com/package/@postman-cs/onboarding-repo-sync) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Exports Postman [collections](https://learning.postman.com/docs/use/use-collections/collections-schemas/) and [environments](https://learning.postman.com/docs/use/send-requests/variables/managing-environments/) into your repository and wires CI, [mock servers](https://learning.postman.com/docs/design-apis/mock-apis/set-up-mock-servers/), and [monitors](https://learning.postman.com/docs/monitoring-your-api/setting-up-monitor/) around them.
 
-Part of the [Postman API Onboarding suite](https://github.com/postman-cs/postman-api-onboarding-action); the composite action's README has the full action-picker table.
+Part of the [Postman Enterprise Automation Suite](https://github.com/postman-cs/postman-api-onboarding-action); the composite action's README has the full action-picker table.
 
 - [Usage](#usage)
 - [Examples](#examples)
@@ -30,7 +30,7 @@ jobs:
           postman-region: us
           postman-api-key: ${{ secrets.POSTMAN_API_KEY }}
 
-      - uses: postman-cs/postman-repo-sync-action@v2
+      - uses: postman-cs/postman-repo-sync-action@v3
         with:
           project-name: core-payments
           postman-region: us
@@ -51,7 +51,7 @@ The example permissions let `GITHUB_TOKEN` commit generated artifacts and update
 ### Full sync with workspace assets
 
 ```yaml
-- uses: postman-cs/postman-repo-sync-action@v2
+- uses: postman-cs/postman-repo-sync-action@v3
   with:
     project-name: core-payments
     workspace-id: ws-123
@@ -201,7 +201,7 @@ with:
 | `current-ref` | Explicit ref override for push-changes when the checkout is detached. | no |  |
 | `committer-name` | Git committer name for sync commits. | no | `Postman` |
 | `committer-email` | Git committer email for sync commits. | no | `support@postman.com` |
-| `postman-api-key` | Postman API key (PMAK). Used only to mint/re-mint the access token (via postman-resolve-service-token-action) and for the Postman CLI spec-lint login. Asset operations (environments, collections, mocks, monitors) run on the access-token gateway and do not use the PMAK. Optional when a valid postman-access-token is supplied; required only for the CLI lint path. | no |  |
+| `postman-api-key` | Postman API key (PMAK). Used only to mint/re-mint the access token (via postman-resolve-service-token-action) and for the Postman CLI login --with-api-key step in the generated CI workflow (collection run). Asset operations (environments, collections, mocks, monitors) run on the access-token gateway and do not use the PMAK. Optional when a valid postman-access-token is supplied (a failing key is replaced by one minted from the token); required as the mint source when postman-access-token is omitted. | no |  |
 | `postman-access-token` | Postman access token minted by postman-resolve-service-token-action. Required for all asset operations (environment create/get/update, collection read, mock, monitor) which run through the access-token gateway. Also used for workspace linking, system environment association, and generated API-key creation. When omitted, the action mints one from postman-api-key (service-account PMAK); if that mint also fails the action fails fast — PMAK is never an asset-routing fallback. | no |  |
 | `team-id` | Postman team ID resolved by postman-resolve-service-token-action. Primary team scope for all downstream actions; included as x-entity-team-id in org-mode Bifrost calls. Falls back to POSTMAN_TEAM_ID when omitted. Set explicitly for org-mode teams. | no | `""` |
 | `secrets-resolver` | Cloud secret store the generated environments seed credential slots for: none (default, no secret-store variables are added), aws (AWS Secrets Manager), azure (Azure Key Vault), or gcp (Google Secret Manager). Must match the secrets-resolver value passed to the bootstrap and smoke-flow actions. | no | `none` |
@@ -221,7 +221,7 @@ with:
 | `spec-id` | Spec Hub UID emitted by bootstrap's spec-id output. When set, it is persisted into .postman/resources.yaml cloudResources so later runs and the generated CI workflow can resolve the spec without re-discovery. | no |  |
 | `spec-content-changed` | Whether bootstrap changed canonical spec content. Native Spec Hub tag publication is skipped on no-op syncs. | no | `true` |
 | `spec-path` | Optional repo-root-relative path to the local OpenAPI file. Recorded in .postman/resources.yaml and .postman/workflows.yaml metadata so the committed artifacts point back at the spec source in this repository; the file itself is not uploaded by this action. | no |  |
-| `postman-region` | Postman data residency region for public API and Postman CLI calls. One of: us or eu. | no | `us` |
+| `postman-region` | Postman data residency region for API, gateway, identity, and Postman CLI calls. One of: us or eu. | no | `us` |
 <!-- inputs-table:end -->
 
 ## Outputs
@@ -292,7 +292,7 @@ postman/collections/[Smoke] core-payments/
   <folder>.yaml
   <request>.yaml
 postman/environments/
-  prod.postman_environment.json
+  core-payments - prod.environment.yaml
 .postman/
   resources.yaml
 ```
